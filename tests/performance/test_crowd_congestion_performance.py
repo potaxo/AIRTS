@@ -24,7 +24,7 @@ from airts.contracts.commands import (
     SetFormationCommand,
 )
 from airts.contracts.events import EventType
-from airts.contracts.spatial import Point, rectangle_region
+from airts.contracts.spatial import Point, PointTarget, rectangle_region
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.spatial_index import SpatialIndex
 from airts.presentation.app import AirtsApp
@@ -278,19 +278,27 @@ def test_tiny_defend_area_allocates_distinct_physical_stations() -> None:
     )
 
 
-def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding() -> None:
+@pytest.mark.parametrize("point_loop", [False, True], ids=["rectangle", "point"])
+def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
+    point_loop: bool,
+) -> None:
     simulation, entity_ids = _crowd_simulation(128)
-    target = rectangle_region(Point(60, 28), Point(62, 30))
+    box = rectangle_region(Point(60, 28), Point(62, 30))
+    target = PointTarget(Point(60, 28)) if point_loop else box
     result = simulation.execute(CreatePatrolCommand(entity_ids, target))
+    assert result.accepted
+    automation = simulation.automations[result.automation_id or ""]
+    parameters = patrol_parameters(automation)
+    if not point_loop:
+        assert parameters.waypoints == box.points
+    starts = list(parameters.waypoint_indices.values())
+    assert [starts.count(index) for index in range(4)] == [32] * 4
 
     simulation.advance(8)
 
     destinations = tuple(simulation.entities[entity_id].move_target for entity_id in entity_ids)
-    assert result.accepted
     assert all(destination is not None for destination in destinations)
     concrete = tuple(destination for destination in destinations if destination is not None)
-    automation = simulation.automations[result.automation_id or ""]
-    parameters = patrol_parameters(automation)
     # Patrol entry points are shared; mobile clearance, rather than a distinct
     # permanent parking station, separates members throughout the route below.
     for key, destination in zip(entity_ids, concrete, strict=True):
@@ -303,14 +311,21 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
         )
         assert destination.distance_to(parameters.waypoints[index]) <= radius + 1e-9
     visited = {key: set() for key in entity_ids}
-    for _ in range(400):
+    late_start = {}
+    displaced: set[str] = set()
+    for step in range(400):
         previous = {key: simulation.entities[key].position for key in entity_ids}
+        if step == 200:
+            late_start = previous
         simulation.advance()
         for key in entity_ids:
             visited[key].add(parameters.waypoint_indices[key])
-            assert simulation.entities[key].position.distance_to(previous[key]) <= (
+            position = simulation.entities[key].position
+            assert position.distance_to(previous[key]) <= (
                 simulation.entities[key].speed * Simulation.TICK_SECONDS + 1e-8
             )
+            if step >= 200 and position.distance_to(late_start[key]) >= 1.0:
+                displaced.add(key)
         index = SpatialIndex({key: simulation.entities[key].position for key in entity_ids})
         for first, second in index.candidate_pairs(SCOUT_CONTACT_DISTANCE):
             assert (
@@ -321,6 +336,13 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
             )
     assert automation.status is AutomationStatus.ACTIVE
     assert all(len(indices) >= 3 for indices in visited.values())
+    assert displaced == set(entity_ids)
+    assert any(
+        event.event_type is EventType.MOVEMENT_BLOCKED
+        and event.details.get("reason")
+        == ("PATROL_WAYPOINT_CONGESTED" if point_loop else "PATROL_CORNER_CONGESTED")
+        for event in simulation.events.events
+    )
 
 
 def test_crowded_waypoint_lookahead_preserves_the_bridge_turn() -> None:

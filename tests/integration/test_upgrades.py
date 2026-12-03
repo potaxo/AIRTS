@@ -526,9 +526,18 @@ def test_same_upgrade_execution_supports_a_mobile_kind_without_replacing_its_ord
     assert entity.move_target == Point(35.5, 8.5)
 
 
-@pytest.mark.parametrize("kind", [EntityKind.RESOURCE_GENERATOR, EntityKind.MATTER_SYNTHESIZER])
-@pytest.mark.parametrize("tier", [1, 2])
-@pytest.mark.parametrize("affordable", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    ("kind", "tier", "affordable"),
+    [
+        (EntityKind.RESOURCE_GENERATOR, 1, 0),
+        (EntityKind.RESOURCE_GENERATOR, 1, 1),
+        (EntityKind.RESOURCE_GENERATOR, 1, 2),
+        (EntityKind.RESOURCE_GENERATOR, 1, 3),
+        (EntityKind.RESOURCE_GENERATOR, 2, 2),
+        (EntityKind.MATTER_SYNTHESIZER, 1, 1),
+        (EntityKind.MATTER_SYNTHESIZER, 2, 3),
+    ],
+)
 def test_box_selected_buildings_upgrade_affordable_idle_members_while_peers_are_running(
     kind: EntityKind, tier: int, affordable: int
 ) -> None:

@@ -106,15 +106,21 @@ def test_blocked_automation_can_be_paused_and_retried() -> None:
     assert automation.transition_history[-3].current is AutomationStatus.BLOCKED
 
 
-def test_area_waypoints_are_deterministic_and_inside_region(
+def test_polygon_patrol_follows_the_boundary_in_clockwise_order(
     make_map: Callable[[int], GameMap],
 ) -> None:
     game_map = make_map(1)
-    region = PolygonRegion((Point(2, 2), Point(9, 2), Point(9, 8), Point(2, 8)))
+    region = PolygonRegion((Point(2, 2), Point(9, 2), Point(9, 8), Point(5, 5), Point(3, 8)))
 
     first = build_patrol_waypoints(region, game_map)
-    second = build_patrol_waypoints(region, game_map)
+    second = build_patrol_waypoints(PolygonRegion(region.points[::-1]), game_map)
 
-    assert first == second
-    assert 1 < len(first) <= 24
-    assert all(region.contains(point) for point in first)
+    assert first == second == region.points
+
+
+def test_rectangle_patrol_starts_at_upper_left_and_wraps_clockwise(
+    make_map: Callable[[int], GameMap],
+) -> None:
+    corners = (Point(2, 2), Point(9, 2), Point(9, 8), Point(2, 8))
+    region = PolygonRegion((corners[2], corners[1], corners[0], corners[3]))
+    assert build_patrol_waypoints(region, make_map(1)) == corners

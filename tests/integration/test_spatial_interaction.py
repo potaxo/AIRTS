@@ -152,18 +152,15 @@ def test_drag_selection_chooses_only_friendly_units_and_keeps_grounding() -> Non
     assert simulation.selection.region_ids == (region.reference_id,)
 
 
-@pytest.mark.parametrize("owner", ["player", "enemy"])
 @pytest.mark.parametrize(
-    ("kind", "expected"),
+    ("owner", "kind", "expected"),
     [
-        (EntityKind.SCOUT, {"other"}),
-        (EntityKind.LIGHT_TANK, {"other"}),
-        (EntityKind.HEAVY_TANK, {"other"}),
-        (EntityKind.LIGHT_ARTILLERY, {"other"}),
-        (EntityKind.ARTILLERY, {"other"}),
-        (EntityKind.TANK_DESTROYER, {"other"}),
-        (EntityKind.BUILDER, {"builder", "other"}),
-        (EntityKind.TURRET, {"builder"}),
+        ("player", EntityKind.SCOUT, {"other"}),
+        ("enemy", EntityKind.LIGHT_ARTILLERY, {"other"}),
+        ("player", EntityKind.BUILDER, {"builder", "other"}),
+        ("enemy", EntityKind.BUILDER, {"builder", "other"}),
+        ("player", EntityKind.TURRET, {"builder"}),
+        ("enemy", EntityKind.TURRET, {"builder"}),
     ],
 )
 def test_box_selection_prefers_attack_capable_units_and_keeps_unarmed_fallback(

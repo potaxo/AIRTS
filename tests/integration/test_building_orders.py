@@ -347,24 +347,40 @@ def test_reclaim_removed_target_refunds_nothing_and_invalid_save_is_rejected(rem
 
 
 def test_reclaim_respects_ownership_and_starting_building_has_zero_refund() -> None:
-    simulation = world()
-    building = simulation.entities["factory"]
-    building.owner_id = "enemy"
-    assert (
-        simulation.execute(ReclaimBuildingCommand(("builder",), "factory")).reason
-        == "TARGET_NOT_OWNED"
+    simulation = Simulation(
+        load_map_data(
+            {
+                "id": "starting_building_reclaim",
+                "name": "Starting building reclaim",
+                "width": 24,
+                "height": 16,
+                "terrain": {"default": "grass"},
+                "entities": [
+                    {"id": "builder", "kind": "builder", "position": [2.5, 4.5]},
+                    {"id": "center", "kind": "command_center", "position": [4, 5]},
+                    {"id": "factory", "kind": "factory", "owner": "enemy", "position": [12, 10]},
+                ],
+            }
+        )
     )
-    center = Entity("center", EntityKind.COMMAND_CENTER, "player", Point(4, 5), 700)
-    simulation.entities[center.entity_id] = center
-    simulation.occupancy.place(center.entity_id, center.occupied_cells)
-    simulation._invalidate_navigation_cache()
+    rejected = simulation.execute(ReclaimBuildingCommand(("builder",), "factory"))
+    assert not rejected.accepted and rejected.reason == "TARGET_NOT_OWNED"
+
+    center = simulation.entities["center"]
+    health = center.health
+    reclaim_rate = simulation.entities["builder"].profile.reclaim_rate
+    reclaim_ticks = (health + reclaim_rate - 1) // reclaim_rate
     before = simulation.resources["player"]
     assert simulation.execute(ReclaimBuildingCommand(("builder",), "center")).accepted
     simulation.advance()
-    assert center.health == 700 - EntityKind.BUILDER.profile.reclaim_rate
+    assert center.health == health - reclaim_rate
     assert simulation.resources["player"] == before
-    simulation.advance(140)
-    assert "center" not in simulation.entities and simulation.resources["player"] == before
+    simulation.advance(reclaim_ticks - 1)
+    assert "center" not in simulation.entities
+    income = (reclaim_ticks // Simulation.TICKS_PER_SECOND) * center.profile.income_per_second
+    assert simulation.resources["player"] == before + income
+    simulation.advance(Simulation.TICKS_PER_SECOND)
+    assert simulation.resources["player"] == before + income
 
 
 def test_reclaim_drains_health_without_early_refund_and_restores_work_in_progress() -> None:

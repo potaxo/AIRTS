@@ -22,12 +22,14 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,package]"
 
       - name: Run functional validation
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m ruff check .
           python -m ruff format --check .
           python -m mypy src
@@ -37,16 +39,19 @@ jobs:
       - name: Build Windows debug package
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onedir --console --collect-data airts --name AIRTS src/airts/__main__.py
+          # Include the dynamically loaded OpenGL backend and its native extensions.
+          python -m PyInstaller --noconfirm --clean --onedir --console `
+            --collect-data airts --collect-all moderngl --collect-all glcontext `
+            --name AIRTS src/airts/__main__.py
 
       - name: Verify executable
         shell: pwsh
+        working-directory: dist/AIRTS
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
         run: |
-          if (-not (Test-Path "dist\AIRTS\AIRTS.exe")) {
-            throw "Expected executable dist\AIRTS\AIRTS.exe was not created."
-          }
-
-          Get-ChildItem "dist\AIRTS" -Recurse
+          .\AIRTS.exe --legacy-map --renderer software --max-frames 1
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

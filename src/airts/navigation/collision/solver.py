@@ -37,6 +37,7 @@ def advance_positions(
     recovery_targets: FloatArray | None = None,
     recovery_tolerances: FloatArray | None = None,
     recovery_status: IntArray | None = None,
+    contact_cohorts: IntArray | None = None,
 ) -> tuple[FloatArray, BoolArray, int]:
     """Bounded contact prediction followed by continuous, serial certification.
 
@@ -56,8 +57,12 @@ def advance_positions(
     columns, rows = ceil(width / bucket_size), ceil(height / bucket_size)
     heads = np.full(columns * rows, -1, dtype=np.int64)
     links = np.full(len(positions), -1, dtype=np.int64)
-    goal_heads = np.full(columns * rows, -1, dtype=np.int64)
-    goal_links = np.full(len(positions), -1, dtype=np.int64)
+    has_anchor_requests = (
+        recovering is not None
+        and recovery_ticks is not None
+        and (bool(recovering.any()) or bool(np.any(recovery_ticks >= 0)))
+    )
+    needs_goal_index = has_anchor_requests
     bucket_directions = np.zeros(columns * rows, dtype=np.int64)
     directions = np.zeros(len(positions), dtype=np.int64)
     goal_distances = np.empty(len(positions), dtype=np.float64)
@@ -74,10 +79,8 @@ def advance_positions(
             columns - 1, max(0, floor(x / bucket_size))
         )
         links[key], heads[bucket] = heads[bucket], key
-        goal_bucket = min(rows - 1, max(0, floor(goals[key, 1] / bucket_size))) * columns + min(
-            columns - 1, max(0, floor(goals[key, 0] / bucket_size))
-        )
-        goal_links[key], goal_heads[goal_bucket] = goal_heads[goal_bucket], key
+        if stationary[key] and (targets[key, 0] != x or targets[key, 1] != y):
+            needs_goal_index = True
         gx, gy = goals[key, 0] - x, goals[key, 1] - y
         goal_distances[key] = hypot(gx, gy)
         length = max(goal_distances[key], 1e-9)
@@ -87,6 +90,15 @@ def advance_positions(
             directions[key] = direction
             bucket_directions[bucket] |= direction
             all_directions |= direction
+    # Goal buckets are only queried by a stationary body with a return intent.
+    goal_heads = np.full(columns * rows if needs_goal_index else 0, -1, dtype=np.int64)
+    goal_links = np.full(len(positions) if needs_goal_index else 0, -1, dtype=np.int64)
+    if needs_goal_index:
+        for key in range(len(positions)):
+            goal_bucket = min(rows - 1, max(0, floor(goals[key, 1] / bucket_size))) * columns + min(
+                columns - 1, max(0, floor(goals[key, 0] / bucket_size))
+            )
+            goal_links[key], goal_heads[goal_bucket] = goal_heads[goal_bucket], key
     scratch = np.empty(len(positions), dtype=np.int64)
     static_capacity = (ceil((maximum_step + maximum_radius) * 2) + 2) ** 2
     planes = np.empty((len(positions) + static_capacity + 4, 3), dtype=np.float64)
@@ -95,7 +107,9 @@ def advance_positions(
     depths = np.zeros(len(positions), dtype=np.float64)
     minimum_distances = np.full(len(positions), 1e30, dtype=np.float64)
     coincident = np.zeros(len(positions), dtype=np.bool_)
-    demands = np.zeros(len(positions), dtype=np.bool_) if stalled is None else stalled.copy()
+    demands = np.zeros(len(positions), dtype=np.bool_)
+    if contact_cohorts is not None and stalled is not None and bool(contact_cohorts.any()):
+        demands[:] = stalled & (contact_cohorts != 0) & active
     yielded = np.zeros(len(positions), dtype=np.bool_)
     glancing = np.zeros(len(positions), dtype=np.bool_)
     regions = np.arange(len(positions), dtype=np.int64)
@@ -111,7 +125,7 @@ def advance_positions(
         and recovery_targets is not None
         and recovery_tolerances is not None
         and recovery_status is not None
-        and (bool(recovering.any()) or bool(np.any(recovery_ticks >= 0)))
+        and has_anchor_requests
     ):
         regions, recovery_modes, recovery_leaders, _, joint_probe, recovery_checks = (
             _recovery_regions(
@@ -154,24 +168,17 @@ def advance_positions(
                     speeds[key] *= 0.5
                     active[key], stationary[key] = True, False
                     geometric_leaders[key] = True
-                    if (
-                        hypot(
+                    # Only a registered anchor return may request a joint opening.
+                    demands[key] = (
+                        stalled is not None
+                        and stalled[key]
+                        and hypot(
                             targets[key, 0] - positions[key, 0], targets[key, 1] - positions[key, 1]
                         )
-                        <= 1e-9
-                    ):
-                        demands[key] = False
-                else:
-                    # A destination region schedules opening demand, not every
-                    # harmless return. Preserve followers' original weak route;
-                    # a body needed for release takes its certified seed below.
-                    # Free, separated corridors need not wait for the leader.
-                    demands[key] = False
+                        > 1e-9
+                    )
             elif mode == 2:
                 targets[key] = goals[key]
-                demands[key] = False
-            elif not active[key]:
-                demands[key] = False
         driven = active.copy()
     for key in order:
         if recovery_modes[regions[key]] == 2:
@@ -279,7 +286,7 @@ def advance_positions(
             preferred[key, 0], preferred[key, 1] = mx, my
 
     has_motion = bool(active.any()) or bool(np.any(preferred != 0.0))
-    relay_pressure = False
+    relaying = np.zeros(len(positions), dtype=np.bool_)
     # Predict only local contact corrections. Two sweeps transmit pressure along
     # short queues without recursive pushing; longer chains advance over ticks.
     for _iteration in range(2):
@@ -308,11 +315,13 @@ def advance_positions(
                     continue
                 if active[key] and stationary[other]:
                     continue  # The pathless endpoint owns this prediction edge.
+                if _iteration and not (driven[key] or driven[other]):
+                    continue  # The first sweep already discovered resting overlaps.
                 checks += 1
                 metrics[2] += 1
                 nx, ny, length = _pair_normal(key, other, positions, identity_directions)
                 clearance = radii[key] + radii[other] - length
-                if _iteration == 0 and clearance >= -(speeds[key] + speeds[other]) * 0.25:
+                if _iteration == 0 and clearance > 1e-8:
                     first, second = _root(parents, key), _root(parents, other)
                     root, joined = min(first, second), max(first, second)
                     parents[joined] = root
@@ -341,7 +350,7 @@ def advance_positions(
                     and active[other]
                     and (masses[key] == masses[other] or not (strong[key] or strong[other]))
                 ):
-                    continue  # Certified directly; no passive intent to predict.
+                    continue  # Ordinary passing pairs are certified directly.
                 # Non-overlaps have a feasible zero displacement. Recover existing
                 # overlap gradually, never require an impossible full correction.
                 required = min(clearance + 1e-8, (speeds[key] + speeds[other]) * 0.25)
@@ -352,7 +361,7 @@ def advance_positions(
                 if deficit <= 1e-9:
                     continue
                 if stationary[key] and stationary[other] and (yielded[key] or yielded[other]):
-                    relay_pressure = True
+                    relaying[key], relaying[other] = True, True
                 # Cancel recovery only under actual approaching contact pressure,
                 # not merely because a moving neighbor is inside the envelope.
                 for member, incoming in ((key, other), (other, key)):
@@ -495,7 +504,8 @@ def advance_positions(
         targets,
         strong,
         pressure,
-        relay_pressure,
+        relaying,
+        contact_cohorts,
     )
     checks += seed_checks
     checks += _return_anchors(
@@ -572,7 +582,8 @@ def advance_positions(
         vx, vy = preferred[key]
         sx, sy = seed[key]
         release = hypot(sx, sy)
-        if hypot(vx, vy) <= 1e-12 and release <= 1e-12:
+        preferred_length = hypot(vx, vy)
+        if preferred_length <= 1e-12 and release <= 1e-12:
             if active[key]:
                 pressure[key] = True
             continue  # Earlier certificates already kept clear of this resting body.
@@ -587,10 +598,11 @@ def advance_positions(
             # Summing pairwise prediction again distorts it and scatters the
             # component farther than necessary. Active travel retains intent.
             vx, vy = (vx + sx, vy + sy) if active[key] else (sx, sy)
+            preferred_length = hypot(vx, vy)
         neighbors = _neighbors(
             x,
             y,
-            radii[key] + maximum_radius + speeds[key] + maximum_step,
+            radii[key] + maximum_radius + limit + maximum_step,
             positions,
             heads,
             links,
@@ -614,8 +626,8 @@ def advance_positions(
                 planes[count] = (nx, ny, clearance)
                 count += 1
         mx, my, feasible = _solve_step(vx, vy, limit, planes, count)
-        if feasible and hypot(vx, vy) > 1e-9 and mx * vx + my * vy < 0.9 * (vx * vx + vy * vy):
-            step = hypot(vx, vy)
+        if feasible and preferred_length > 1e-9 and mx * vx + my * vy < 0.9 * (vx * vx + vy * vy):
+            step = preferred_length
             best = (mx * vx + my * vy) / step + hypot(mx, my) * 0.25
             for sx, sy in (
                 ((vx - vy) * 0.707106781, (vx + vy) * 0.707106781),
@@ -660,4 +672,5 @@ def warm_collision_kernel() -> None:
         recovery_targets=empty,
         recovery_tolerances=np.empty(0),
         recovery_status=np.empty(0, dtype=np.int64),
+        contact_cohorts=np.empty(0, dtype=np.int64),
     )

@@ -106,12 +106,6 @@ def drive_combat(
             profile = entity.kind.profile
             if profile.attack_damage <= 0 or not entity.is_complete:
                 continue
-            assigned = simulation.assignments.get(key)
-            if (
-                assigned is not None
-                and simulation.automations[assigned].kind is AutomationKind.REPAIR_AND_RETURN
-            ):
-                continue
             if entity.attack_cooldown > 0:
                 entity.attack_cooldown -= 1
             target = simulation.entities.get(entity.attack_target_id or "")

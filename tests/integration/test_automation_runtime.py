@@ -16,6 +16,7 @@ from airts.contracts.automations import (
     DefendParameters,
     ProductionParameters,
     RepairParameters,
+    patrol_parameters,
 )
 from airts.contracts.commands import (
     AttackCommand,
@@ -586,11 +587,13 @@ def test_nearby_defenders_retaliate_then_return_when_attacker_runs_away() -> Non
     )
 
 
-def test_reinforcement_transfers_units_to_target_automation() -> None:
+@pytest.mark.parametrize("rectangle", [False, True], ids=["point", "rectangle"])
+def test_reinforcement_transfers_units_to_target_automation(rectangle: bool) -> None:
     simulation = Simulation(runtime_map())
-    target = simulation.execute(
-        CreatePatrolCommand(("unit_01",), PointTarget(Point(10, 3)), priority=5)
+    patrol_target = (
+        rectangle_region(Point(10, 2), Point(13, 7)) if rectangle else PointTarget(Point(10, 3))
     )
+    target = simulation.execute(CreatePatrolCommand(("unit_01",), patrol_target, priority=5))
     target_id = target.automation_id or ""
     reinforcement = simulation.execute(
         CreateReinforcementCommand(("unit_02", "unit_03"), target_id, 3)
@@ -605,6 +608,9 @@ def test_reinforcement_transfers_units_to_target_automation() -> None:
     )
     assert simulation.automations[target_id].entity_ids == ["unit_01", "unit_02", "unit_03"]
     assert simulation.assignments["unit_02"] == target_id
+    parameters = patrol_parameters(simulation.automations[target_id])
+    if rectangle:
+        assert parameters.waypoint_indices["unit_02"] != parameters.waypoint_indices["unit_03"]
 
 
 def test_reinforcement_waits_when_higher_priority_claims_block_candidates() -> None:

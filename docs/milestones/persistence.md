@@ -119,8 +119,18 @@ diagnostic, without automatic migration.
 
 The current replay tags cover contact-driven pushing and defense regrouping during repair.
 Current saves still restore positions, routes, repair assignments and defense stations.
-Contact trajectories and subsequent events can change after load. Command recording and exact
-replay verification remain available for the current tags.
+Ordinary travel now handles stalls through local contact and replans statically blocked steps.
+This can change trajectories and subsequent events after load. Command recording and exact replay
+verification remain available for the current tags.
+
+Patrol creation and retargeting use the current waypoint geometry and entry distribution. Saved
+patrols restore their stored waypoints, cursor indices and active paths with the current format
+tags, then continue using the current patrol executor. Prior patrol recordings can produce
+different trajectories and events under exact replay verification.
+
+Repair-and-return assignments restore their routes, service phase, weapon target and cooldown
+through the existing save fields. Armed members follow the current firing rules after load.
+Prior recordings involving repair can diverge under exact replay verification with the current tags.
 
 Match v52 introduced a wider interval for extra macro planning in large worlds. Its
 command schedule can change construction and production timing after a match is loaded.

@@ -3,8 +3,39 @@
 from math import ceil, floor, sqrt
 
 import numpy as np
+import pytest
 
 from airts.navigation.collision.returning import _project_anchor_gradient, _return_anchors
+from airts.navigation.collision.solver import advance_positions
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict-with-outsider"])
+def test_stalled_travel_does_not_displace_a_separated_queue(strict: bool) -> None:
+    positions = np.array([[4.0, 5.0], [4.64, 5.0], [5.28, 5.0]])
+    targets = positions.copy()
+    targets[0, 0] += 0.02
+    active = np.array([True, False, False])
+    work = np.zeros(4, dtype=np.int64)
+
+    result, _, _ = advance_positions(
+        positions,
+        targets,
+        targets,
+        np.full(3, 0.3),
+        np.full(3, 0.4),
+        np.ones(3),
+        np.arange(3, dtype=np.int64),
+        active,
+        ~active,
+        np.zeros((12, 12), dtype=np.bool_),
+        0,
+        work=work,
+        stalled=active,
+        contact_cohorts=np.array([1, 1, 0], dtype=np.int64) if strict else None,
+    )
+
+    np.testing.assert_array_equal(result, targets)
+    assert work[1] == 0
 
 
 def test_sparse_projection_releases_redundant_singular_contact_row() -> None:

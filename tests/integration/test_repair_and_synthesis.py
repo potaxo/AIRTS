@@ -14,7 +14,13 @@ from airts.adapters.persistence import (
     save_simulation,
 )
 from airts.adapters.replay import capture_replay, run_replay
-from airts.contracts.automations import AutomationStatus, ConstructionParameters, RepairParameters
+from airts.contracts.automations import (
+    AutomationStatus,
+    ConstructionParameters,
+    RepairParameters,
+    RepairPhase,
+    repair_parameters,
+)
 from airts.contracts.commands import (
     AttackCommand,
     CreateConstructionCommand,
@@ -26,6 +32,7 @@ from airts.contracts.commands import (
     SetDeveloperModeCommand,
     StopCommand,
 )
+from airts.contracts.events import EventType
 from airts.contracts.spatial import Point, PolylineTarget
 from airts.navigation.pathfinding import PathfindingError
 from airts.presentation.app import AirtsApp
@@ -413,6 +420,55 @@ def test_explicit_repair_and_return_shares_hub_capacity_and_returns() -> None:
     simulation.advance(100)
     assert all(simulation.entities[key].health == 100 for key in ("a", "b"))
     assert simulation.automations[result.automation_id or ""].status.terminal
+
+
+def test_repair_and_return_fires_without_interrupting_travel_or_healing(tmp_path: Path) -> None:
+    data = repair_world().game_map.to_dict()
+    data["entities"] = [
+        {"id": "tank", "kind": "light_tank", "position": [4.5, 8.5]},
+        {"id": "hub", "kind": "repair_hub", "position": [25, 8]},
+        {"id": "enemy", "kind": "factory", "owner": "enemy", "position": [14, 12]},
+    ]
+    simulation = Simulation(load_map_data(data))
+    tank = simulation.entities["tank"]
+    start = tank.position
+    tank.health = 20
+    tank.attack_cooldown = 2
+    result = simulation.execute(CreateRepairAndReturnCommand(("tank",)))
+    assert result.accepted and result.automation_id is not None
+    automation_id = result.automation_id
+
+    firing_phases: set[RepairPhase] = set()
+    for _ in range(140):
+        previous = tank.position
+        simulation.advance()
+        automation = simulation.automations[automation_id]
+        if automation.status.terminal:
+            break
+        assert not tank.pursue_target
+        phase = repair_parameters(automation).phases["tank"]
+        shots = simulation.events.query(
+            event_types=frozenset({EventType.PROJECTILE_LAUNCHED}),
+            subject_id="tank",
+            since_tick=simulation.tick,
+        )
+        if not shots or (phase is not RepairPhase.REPAIRING and tank.position == previous):
+            continue
+        assert tank.attack_target_id == "enemy"
+        if phase is RepairPhase.TRAVELING and phase not in firing_phases:
+            save_path = tmp_path / "armed-repair.json"
+            save_simulation(simulation, save_path)
+            restored = load_simulation(save_path)
+            assert restored.export_state() == simulation.export_state()
+            simulation = restored
+            tank = simulation.entities["tank"]
+        firing_phases.add(phase)
+
+    assert firing_phases == {RepairPhase.TRAVELING, RepairPhase.REPAIRING, RepairPhase.RETURNING}
+    assert simulation.automations[automation_id].status is AutomationStatus.COMPLETED
+    assert "tank" not in simulation.assignments
+    assert tank.health == tank.profile.max_health
+    assert tank.position.distance_to(start) <= 0.05
 
 
 def test_hub_loses_target_when_it_leaves_range() -> None:

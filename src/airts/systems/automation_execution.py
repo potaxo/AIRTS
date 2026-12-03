@@ -13,7 +13,6 @@ from airts.contracts.automations import (
     DefendParameters,
     PatrolParameters,
     RepairPhase,
-    patrol_arrival_radius,
     reinforcement_parameters,
     repair_parameters,
     target_center,
@@ -39,6 +38,9 @@ from airts.world.units.schema import EntityCategory
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
+
+
+PATROL_STALL_TICKS = 12
 
 
 @dataclass(slots=True)
@@ -161,7 +163,7 @@ def drive_reinforcement(simulation: Simulation, automation: Automation) -> None:
             simulation, automation, AutomationStatus.COMPLETED, "MINIMUM_FORCE_REACHED"
         )
         return
-    transferred = False
+    transferred: list[str] = []
     for entity_id in parameters.candidate_entity_ids:
         if entity_id in target.entity_ids or entity_id not in simulation.entities:
             continue
@@ -171,9 +173,15 @@ def drive_reinforcement(simulation: Simulation, automation: Automation) -> None:
         target.entity_ids.append(entity_id)
         automation_runtime.initialize_runtime_entity(simulation, target, entity_id)
         parameters.transferred_entity_ids.append(entity_id)
-        transferred = True
+        transferred.append(entity_id)
         if len(target.entity_ids) >= parameters.minimum_units:
             break
+    if transferred and isinstance(target.parameters, PatrolParameters):
+        target.parameters.waypoint_indices.update(
+            automation_runtime.initial_patrol_indices(
+                simulation, target.parameters, tuple(transferred)
+            )
+        )
     if len(target.entity_ids) >= parameters.minimum_units:
         if target.status is AutomationStatus.WAITING:
             automation_lifecycle.transition(
@@ -363,6 +371,21 @@ def interrupt_patrol(entity: Entity, parameters: PatrolParameters) -> None:
     movement.reset_movement_liveness(entity)
 
 
+def _patrol_approach_is_crowded(simulation: Simulation, entity: Entity) -> bool:
+    if entity.contact_wait_ticks:
+        return True
+    # A unit can drift sideways in a crowd without reporting a fully blocked step.
+    if entity.no_progress_ticks < 2 * PATROL_STALL_TICKS:
+        return False
+    x, y = simulation.game_map.cell_for(entity.position)
+    return any(
+        key != entity.entity_id
+        and simulation.entities[key].is_movable
+        and entity.position.distance_to(simulation.entities[key].position) <= 1.5
+        for key in simulation.occupancy.occupants_in(x - 2, y - 2, x + 3, y + 3)
+    )
+
+
 def drive_patrol(
     simulation: Simulation,
     automation: Automation,
@@ -480,82 +503,109 @@ def drive_patrol(
                 )
                 continue
         entity.state = UnitState.PATROLLING
-    travelers = [
-        simulation.entities[key]
-        for key in ordered
-        if simulation.assignments.get(key) == automation.automation_id
-        and not simulation.entities[key].pursue_target
-        and simulation.entities[key].repair_target_id is None
-    ]
-    center = (
-        Point(
-            sum(entity.position.x for entity in travelers) / len(travelers),
-            sum(entity.position.y for entity in travelers) / len(travelers),
-        )
-        if travelers
-        else None
-    )
+    waypoints = parameters.waypoints
+    areas = parameters.arrival_areas(radius, len(ordered), simulation.game_map)
+    waypoint_count = len(waypoints)
+    blocked = simulation._building_cells()
     allowance = simulation._routes.automation_allowance(simulation.AUTOMATION_ROUTE_BUDGET)
     for key in scheduled_entity_ids(simulation, automation):
         if simulation.assignments.get(key) != automation.automation_id:
             continue
         entity = simulation.entities[key]
-        if entity.path and not entity.pursue_target and entity.repair_target_id is None:
-            previous_index = (parameters.waypoint_indices.get(key, 0) - 1) % len(
-                parameters.waypoints
-            )
-            anchor = parameters.waypoints[previous_index]
-            tolerance = patrol_arrival_radius(
-                parameters.waypoints, previous_index, radius, len(ordered)
-            )
-            distance = entity.position.distance_to(anchor)
-            if distance <= tolerance + 1e-9 or (
-                center is not None
-                and center.distance_to(anchor) <= tolerance + 1e-9
-                and distance <= tolerance * 2 + 1e-9
+        if entity.pursue_target or entity.repair_target_id is not None:
+            continue
+        waypoint_index = parameters.waypoint_indices[key]
+        skipped_index = None
+        recovering = False
+        if entity.path:
+            previous_index = (waypoint_index - 1) % waypoint_count
+            area = areas[previous_index]
+            distance = entity.position.distance_to(waypoints[previous_index])
+            approach = area.approach
+            if distance <= area.radius + 1e-9 and (
+                approach is None
+                or approach.contains(entity.position)
+                or (
+                    not parameters.follows_rectangle_corners
+                    and entity.move_target is not None
+                    and not approach.contains(entity.move_target)
+                )
             ):
                 entity.path.clear()
                 entity.move_target = None
                 movement.reset_movement_liveness(entity)
+                simulation._movement_blocked.discard(key)
                 simulation.events.record(
                     simulation.tick,
                     EventType.MOVEMENT_COMPLETED,
                     key,
                     position=[entity.position.x, entity.position.y],
                 )
-        if (
-            entity.path
-            or entity.pursue_target
-            or entity.repair_target_id is not None
-            or simulation.assignments.get(key) != automation.automation_id
-        ):
+            elif entity.no_progress_ticks >= PATROL_STALL_TICKS:
+                crowded = (
+                    waypoint_count > 1
+                    and distance <= 2 * area.radius
+                    and _patrol_approach_is_crowded(simulation, entity)
+                )
+                recovery_due = (
+                    entity.no_progress_ticks >= simulation.NO_PROGRESS_YIELD_TICKS
+                    and entity.route_ticks % simulation.NO_PROGRESS_YIELD_TICKS == 0
+                )
+                if not crowded and not recovery_due:
+                    continue
+                body_radius = collision_radius(entity.kind)
+                if crowded and simulation._routes.disc_segment(
+                    entity.position, entity.move_target or entity.path[-1], blocked, body_radius
+                ):
+                    skipped_index = previous_index
+                elif recovery_due and not simulation._routes.disc_segment(
+                    entity.position, entity.path[0], blocked, body_radius
+                ):
+                    # Rejoin the same approach through its shared field, under patrol admission.
+                    waypoint_index = previous_index
+                    recovering = True
+                else:
+                    continue
+            else:
+                continue
+        if waypoint_count == 1 and entity.position.distance_to(waypoints[0]) <= areas[0].radius:
             continue
         if not allowance.claim():
             break
-        waypoint_index = parameters.waypoint_indices.get(key, 0)
-        anchor = parameters.waypoints[waypoint_index]
+        if recovering:
+            simulation._movement_replan_count += 1
         try:
-            blocked = simulation._building_cells()
-            goals = simulation._routes.arrival_goals(
-                anchor,
-                patrol_arrival_radius(parameters.waypoints, waypoint_index, radius, len(ordered)),
+            target, path = movement.patrol_leg_path(
+                simulation,
+                entity,
+                parameters,
+                waypoint_index,
+                areas[waypoint_index],
                 radius,
                 blocked,
             )
-            if not goals:
-                raise PathfindingError(f"NO_PATROL_APPROACH:{waypoint_index}")
-            target = min(goals, key=entity.position.distance_to)
-            path = simulation._routes.segment_path(entity.position, target, blocked)
-            if path is None:
-                target, path = simulation._routes.shared_path_to_any(
-                    entity.position, goals, blocked
-                )
         except PathfindingError as error:
             automation_lifecycle.transition(
                 simulation, automation, AutomationStatus.BLOCKED, str(error)
             )
             return
-        parameters.waypoint_indices[key] = (waypoint_index + 1) % len(parameters.waypoints)
+        if recovering and entity.move_target == target and tuple(entity.path) == path.waypoints:
+            continue
+        if skipped_index is not None:
+            simulation.events.record(
+                simulation.tick,
+                EventType.MOVEMENT_BLOCKED,
+                key,
+                reason=(
+                    "PATROL_CORNER_CONGESTED"
+                    if parameters.follows_rectangle_corners
+                    else "PATROL_WAYPOINT_CONGESTED"
+                ),
+                automation_id=automation.automation_id,
+                waypoint_index=skipped_index,
+                position=[entity.position.x, entity.position.y],
+            )
+        parameters.waypoint_indices[key] = (waypoint_index + 1) % waypoint_count
         movement.start_path(
             simulation, entity, target, path, automation.automation_id, UnitState.PATROLLING
         )

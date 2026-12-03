@@ -112,9 +112,12 @@ target state in one scan, then visits only firing candidates or route failures i
 Static routing uses four-neighbor weighted reverse Dijkstra fields and a bounded LRU cache keyed
 by destinations and building obstacles. Fields retain an indexed-heap frontier and expand until
 the requested start is settled. Connectivity validation avoids materializing unused paths.
-When an individual unit stalls, recovery reuses a resident field for its goal. A cold,
-single-unit repair uses A* with a Manhattan lower bound and the same weighted route and
+When terrain or a building blocks a stalled unit's current step, recovery reuses a resident field
+for its goal. Explicit strict formations may also retry a stalled step while reforming.
+A cold, single-unit repair uses A* with a Manhattan lower bound and the same weighted route and
 predecessor tie rules. The temporary search stays out of the shared field cache.
+When that search finds no route, exact connected regions remain cached for the same obstacle
+snapshot. Later recovery attempts can reject disconnected routes before building another field.
 Placing or removing a building preserves fields whose explored cells and frontiers are
 clear of the changed footprint and its four-neighbor boundary. The next search uses the
 new obstacle mask. Full world restoration clears derived navigation state. Reuse can
@@ -176,24 +179,27 @@ gameplay contracts or hardware-performance evidence for AIRTS.
 - Armed patrollers interrupt for the nearest hostile in their own vision, retain pursuit, then
   resume the interrupted leg after destruction or departure beyond the patrol margin. That margin
   is measured outside the point disk, polyline or filled polygon, not from the moving unit.
-- Line and area patrol members advance independently on entering their current waypoint's
-  arrival disk, without waiting for a fixed station or the rest of the army. The ordinary disk
-  radius is two cells; short legs use 35% of adjacent nonzero leg lengths, with a minimum of
-  0.75 cells, the group's maximum body diameter plus 0.12 cells, or
-  `1.5 * maximum_body_radius * sqrt(member_count)`, whichever is largest. Large armies can
-  pass near a waypoint as a formation instead of feeding every member through a small disk;
-  their ordinary arrival radius expands to this minimum when it exceeds two cells.
-  When the active traveling group's center enters that disk, nearby followers within twice
-  the radius may also continue their dispatched leg. Distant stragglers still approach it.
-  This prevents front ranks circulating in place from blocking the tail outside a small patrol
-  region. Combat/repair interruptions are excluded from the traveling center.
-  Dense generated routes therefore do not recreate a sub-unit arrival bottleneck.
-  A waypoint may lie on terrain or a building when its disk has a reachable, body-clear approach.
-  Validation requires every member to reach each disk; it does not require reaching the center.
-  Members share bounded cached entry points and multi-goal navigation fields, using the group's
-  maximum unit radius. Patrol has no per-member stationary slot/capacity requirement. Static
-  obstacle changes invalidate approach caches; mobile occupancy remains collision work.
-  Route admission rotates within the existing budgets, including small regions.
+- Patrol groups enter at nearby waypoints subject to an even per-waypoint capacity. Members
+  advance independently using their current leg's arrival area. The ordinary disk radius is two
+  cells. Short legs use 35% of their closest nonzero adjacent leg, with a minimum of 0.75 cells,
+  the group's maximum body diameter plus 0.12 cells, or
+  `1.5 * maximum_body_radius * sqrt(member_count)`, whichever is largest.
+- Rectangles follow their corners clockwise. A point follows an inscribed clockwise square.
+  Their arrival quadrants leave more turning room whenever the route is tight for the crowd.
+  Irregular areas follow the outline clockwise using up to 24 boundary vertices. Nearby turns
+  prefer the far side of the preceding leg's midpoint. Open polylines follow the authored
+  waypoints in both directions and favor the traveler's right side, switching sides at the
+  turn when there is body-clear room. Closed polylines cycle in the authored order. When
+  terrain rules out the preferred approach, point, line and
+  nonrectangular area patrols use the reachable part of the arrival disk.
+- A waypoint may be on terrain or a building when its arrival area has a reachable, body-clear
+  approach. Members share cached approach points and multi-goal fields using the group's maximum
+  body radius. A member stalled near a waypoint may advance after 12 ticks without progress and
+  recent contact, or after 24 ticks without progress and a nearby mobile body. The remaining
+  direct leg must be statically clear. Skips record congestion and use ordinary route admission.
+  Static obstructions replan toward the same arrival area through shared fields and the same
+  budget. Congestion on a statically clear current step uses local collision handling. Building
+  changes invalidate approach caches.
 - Builders patrol to repair the nearest damaged, completed owned building within their vision
   and patrol margin, then resume after full repair or removal. Ownership remains active throughout
   either interruption; pause, cancel and manual replacement stop it through the command boundary.
@@ -331,9 +337,11 @@ can shift the queue in one push. It uses one common displacement capped by the s
 body and certified against terrain, map edges and external bodies. Internal spacing is preserved
 and displaced units keep their orders and hold anchors.
 
-Compressed contact components and legal components with sustained stalled travel or compatible
-return demand may receive a joint feasible release. Conflicting resting destinations stay waiting
-intents rather than evicting occupants. Stable identity directions separate coincident centers
+Physical overlap and compatible Hold or defense return demand may receive a joint feasible release.
+A stalled strict formation may recover its layout within its own cohort. Ordinary stalled travel
+continues through local contact handling and safe waiting. Queue pushes
+start in the region where an impact is relayed through neighboring resting bodies. Conflicting
+resting destinations stay waiting intents. Stable identity directions separate coincident centers
 without reversing distinct-center separation. Affine expansion/finite corridor directions respect
 static planes, each body's speed circle and internal/external pair clearance. Internal corners
 covered by adjacent blocked cells cannot fabricate barriers along a continuous wall.
@@ -396,7 +404,9 @@ may leave a blocked component; this is not proof that free space is physically a
 
 Repair-and-return selects health strictly below the command threshold, prefers hubs,
 then resumes suspended work or returns to the prior position. AI and the manual repair shortcut
-submit the same single group command. Enrollment filters healthy units first, snapshots completed
+submit the same single group command. Armed units use ordinary in-range fire throughout the repair
+assignment, including travel and healing. Firing preserves the repair route and service assignment.
+Enrollment filters healthy units first, snapshots completed
 owned repair sources once, and selects by source priority, straight-line center distance and ID.
 Service areas and static connectivity are reused across the command; unreachable sources are
 skipped. Enrollment constructs no complete movement paths. Actual travel and free service slots

@@ -10,9 +10,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from airts.contracts.automations import DefendParameters, patrol_arrival_radius
+from airts.contracts.automations import (
+    DefendParameters,
+    PatrolArrival,
+    PatrolParameters,
+)
 from airts.contracts.events import EventType
-from airts.contracts.spatial import Point
+from airts.contracts.spatial import HalfPlane, Point, PolylineTarget
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.collision.solver import advance_positions
 from airts.navigation.pathfinding import (
@@ -24,7 +28,7 @@ from airts.navigation.pathfinding import (
 )
 from airts.systems import formations
 from airts.systems.assignment_state import state_for_assignment
-from airts.world._numeric import BoolArray, FloatArray, IntArray, compile_numeric
+from airts.world._numeric import BoolArray, FloatArray, IntArray, compile_numeric, point_coordinates
 from airts.world.entities import Entity, OrderKind, UnitState
 from airts.world.map import Cell, footprint_cells
 from airts.world.units.catalog import EntityKind
@@ -149,11 +153,18 @@ class MovementWorkspace:
         }
         self.booleans = {
             key: np.empty(self.capacity, dtype=np.bool_)
-            for key in ("moving", "stationary", "routed", "stalled", "recovering", "released")
+            for key in (
+                "moving",
+                "stationary",
+                "routed",
+                "stalled",
+                "recovering",
+                "released",
+            )
         }
         self.integers = {
             key: np.empty(self.capacity, dtype=np.int64)
-            for key in ("ticks", "status", "feedback", "feedback_indices")
+            for key in ("ticks", "status", "feedback", "feedback_indices", "contact_cohorts")
         }
         self.integers["work"] = np.empty(4, dtype=np.int64)
 
@@ -389,6 +400,33 @@ def _route_obstacles(
     return blocked - {start, end} if start in blocked or end in blocked else blocked
 
 
+def _patrol_lane_entry_pending(simulation: Simulation, entity: Entity) -> bool:
+    job = simulation.automations.get(simulation.assignments.get(entity.entity_id, ""))
+    if (
+        job is None
+        or not isinstance(job.parameters, PatrolParameters)
+        or not isinstance(job.parameters.target, PolylineTarget)
+        or job.parameters.uses_corner_quadrants
+    ):
+        return False
+    parameters = job.parameters
+    waypoint_index = (parameters.waypoint_indices[entity.entity_id] - 1) % len(parameters.waypoints)
+    anchor, previous = (
+        parameters.waypoints[waypoint_index],
+        parameters.waypoints[waypoint_index - 1],
+    )
+    dx, dy = anchor.x - previous.x, anchor.y - previous.y
+
+    def on_travel_side(point: Point) -> bool:
+        return dx * (point.y - anchor.y) - dy * (point.x - anchor.x) >= 0
+
+    return (
+        on_travel_side(entity.path[0])
+        and on_travel_side(entity.path[-1])
+        and not on_travel_side(entity.position)
+    )
+
+
 HOLD_TOLERANCE = 0.04
 CONTACT_WAIT_TICKS = 8
 RECOVERY_RETRY_TICKS = 20
@@ -527,6 +565,12 @@ def move_entities(simulation: Simulation) -> None:
     for entity in entities:
         path = entity.path
         if len(path) < 2:
+            continue
+        if (
+            len(path) == 2
+            and entity.state is UnitState.PATROLLING
+            and _patrol_lane_entry_pending(simulation, entity)
+        ):
             continue
         # The helper returns this exact snapshot unless an embedded endpoint
         # needs an exception. Comparing equal frozensets rescans every building
@@ -722,7 +766,9 @@ def move_entities(simulation: Simulation) -> None:
     speeds[:] = floats["base_speeds"]
     # Sample original centers in one batch; the solver shares this cap for all motion.
     speeds /= simulation._routes.movement_costs_at(positions)
-    formations.coordinate(simulation, entities, target_data, speeds)
+    contact_cohorts = integers["contact_cohorts"]
+    contact_cohorts.fill(0)
+    formations.coordinate(simulation, entities, target_data, speeds, contact_cohorts)
     masses = floats["masses"]
     moving, stationary = booleans["moving"], booleans["stationary"]
     # One stable front ordering for active routes and nearby resting bodies.
@@ -769,6 +815,7 @@ def move_entities(simulation: Simulation) -> None:
         recovery_targets=floats["recovery_targets"],
         recovery_tolerances=floats["tolerances"],
         recovery_status=recovery_status,
+        contact_cohorts=contact_cohorts,
     )
     simulation._collision_pair_check_count += checks
     simulation._contact_candidate_count += int(work[0])
@@ -874,31 +921,32 @@ def _finish_path(simulation: Simulation, entity: Entity) -> None:
 def _recover_path(simulation: Simulation, entity: Entity, obstacles: frozenset[Cell]) -> None:
     if (
         not entity.path
+        or entity.state is UnitState.PATROLLING
         or entity.no_progress_ticks < simulation.NO_PROGRESS_YIELD_TICKS
         or entity.route_ticks % simulation.NO_PROGRESS_YIELD_TICKS
-        or not simulation._routes.claim_combat_route()
     ):
         return
+    if entity.formation_leg is None and simulation._routes.disc_segment(
+        entity.position, entity.path[0], obstacles, collision_radius(entity.kind)
+    ):
+        # Mobile congestion on the current step belongs to contact handling.
+        return
+    if not simulation._routes.claim_combat_route():
+        return
+    target = entity.move_target or entity.path[-1]
+    blocked = _route_obstacles(simulation, entity, obstacles)
     try:
         simulation._movement_replan_count += 1
-        route = simulation._routes.recovery_path(
-            entity.position,
-            entity.move_target or entity.path[-1],
-            _route_obstacles(simulation, entity, obstacles),
-        )
+        route = simulation._routes.recovery_path(entity.position, target, blocked)
     except PathfindingError:
         return
-    entity.path = _endpoint_waypoints(
-        simulation,
-        entity,
-        entity.move_target or entity.path[-1],
-        route,
-        _route_obstacles(simulation, entity, obstacles),
-    )
-    target = entity.path[0] if entity.path else None
-    if target != entity.progress_target:
-        entity.progress_target = target
-        entity.progress_distance = entity.position.distance_to(target) if target else None
+    entity.path = _endpoint_waypoints(simulation, entity, target, route, blocked)
+    next_waypoint = entity.path[0] if entity.path else None
+    if next_waypoint != entity.progress_target:
+        entity.progress_target = next_waypoint
+        entity.progress_distance = (
+            entity.position.distance_to(next_waypoint) if next_waypoint is not None else None
+        )
         entity.no_progress_ticks = 0
 
 
@@ -977,22 +1025,98 @@ def validate_paths(
 
 
 def validate_patrol_paths(
-    simulation: Simulation, entity_ids: tuple[str, ...], waypoints: tuple[Point, ...]
+    simulation: Simulation, entity_ids: tuple[str, ...], parameters: PatrolParameters
 ) -> None:
     """Every member must reach each arrival area, not its possibly obstructed center."""
     blocked = simulation._building_cells()
     radius = max(collision_radius(simulation.entities[key].kind) for key in entity_ids)
-    for index, anchor in enumerate(waypoints):
+    waypoints = parameters.waypoints
+    areas = parameters.arrival_areas(radius, len(entity_ids), simulation.game_map)
+    starts = tuple(simulation.entities[key].position for key in entity_ids)
+    coordinates = point_coordinates(starts) if len(starts) >= 32 else None
+    for index, (anchor, area) in enumerate(zip(waypoints, areas, strict=True)):
         goals = simulation._routes.arrival_goals(
             anchor,
-            patrol_arrival_radius(waypoints, index, radius, len(entity_ids)),
+            area.radius,
             radius,
             blocked,
+            approach=area.approach if parameters.follows_rectangle_corners else None,
         )
         if not goals:
             raise PathfindingError(f"NO_PATROL_APPROACH:{index}")
-        if any(
-            not simulation._routes.can_reach_any(simulation.entities[key].position, goals, blocked)
-            for key in entity_ids
-        ):
+        reachable = (
+            bool(simulation._routes.can_reach_many(coordinates, goals, blocked).all())
+            if coordinates is not None
+            else all(simulation._routes.can_reach_any(start, goals, blocked) for start in starts)
+        )
+        if not reachable:
             raise PathfindingError(f"NO_PATH_TO_PATROL_AREA:{index}")
+
+
+def patrol_leg_path(
+    simulation: Simulation,
+    entity: Entity,
+    parameters: PatrolParameters,
+    index: int,
+    area: PatrolArrival,
+    radius: float,
+    blocked: frozenset[Cell],
+) -> tuple[Point, PathResult]:
+    """Prefer the directional approach, using the whole disk if terrain closes that side."""
+    routes = simulation._routes
+    anchor = parameters.waypoints[index]
+    start = entity.position
+    goals = routes.arrival_goals(anchor, area.radius, radius, blocked, approach=area.approach)
+    if goals:
+        target = min(goals, key=start.distance_to)
+        if (
+            isinstance(parameters.target, PolylineTarget)
+            and isinstance(area.approach, HalfPlane)
+            and start.distance_to(parameters.waypoints[index - 1]) <= area.radius + 1e-9
+        ):
+            via_lane = _patrol_lane_path(simulation, start, target, area.approach, radius, blocked)
+            if via_lane is not None:
+                return target, via_lane
+        direct = routes.segment_path(start, target, blocked, radius=radius)
+        if direct is not None:
+            return target, direct
+    if (
+        area.approach is not None
+        and not parameters.follows_rectangle_corners
+        and (not goals or not routes.can_reach_any(start, goals, blocked))
+    ):
+        goals = routes.arrival_goals(anchor, area.radius, radius, blocked)
+    if not goals:
+        raise PathfindingError(f"NO_PATROL_APPROACH:{index}")
+    target, path = routes.shared_path_to_any(start, goals, blocked)
+    waypoints = tuple(_endpoint_waypoints(simulation, entity, target, path, blocked))
+    return target, PathResult(path.cells, waypoints, path.cost, path.prefix_costs)
+
+
+def _patrol_lane_path(
+    simulation: Simulation,
+    start: Point,
+    target: Point,
+    approach: HalfPlane,
+    radius: float,
+    blocked: frozenset[Cell],
+) -> PathResult | None:
+    # Change sides at the turning area so the two flows stay apart on the long leg.
+    distance = -approach.signed_offset(start)
+    if distance <= 1e-9:
+        return None
+    entry = Point(start.x + approach.normal.x * distance, start.y + approach.normal.y * distance)
+    routes = simulation._routes
+    to_entry = routes.segment_path(start, entry, blocked, radius=radius)
+    if to_entry is None:
+        return None
+    along_lane = routes.segment_path(
+        entry, target, blocked, initial_cost=to_entry.cost, radius=radius
+    )
+    if along_lane is None:
+        return None
+    return PathResult(
+        to_entry.cells + along_lane.cells[1:],
+        to_entry.waypoints + along_lane.waypoints,
+        along_lane.cost,
+    )

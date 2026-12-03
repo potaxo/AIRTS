@@ -1,4 +1,4 @@
-"""Shared runtime initialization and defend-formation maintenance."""
+"""Shared runtime initialization and spatial automation deployment."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from airts.contracts.automations import (
     AutomationKind,
     AutomationStatus,
     DefendParameters,
+    PatrolParameters,
     area_coverage_order,
     assign_formation_slots,
     defend_parameters,
@@ -25,6 +26,27 @@ from airts.world.entities import UnitState
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
+
+
+def initial_patrol_indices(
+    simulation: Simulation, parameters: PatrolParameters, entity_ids: tuple[str, ...]
+) -> dict[str, int]:
+    if len(parameters.waypoints) == 1:
+        return dict.fromkeys(entity_ids, 0)
+
+    waypoints = parameters.waypoints
+    capacity = ceil(len(entity_ids) / len(waypoints))
+    counts = [0] * len(waypoints)
+    indices: dict[str, int] = {}
+    for key in sorted(entity_ids):
+        position = simulation.entities[key].position
+        index = min(
+            (index for index, count in enumerate(counts) if count < capacity),
+            key=lambda index: position.distance_to(waypoints[index]),
+        )
+        indices[key] = index
+        counts[index] += 1
+    return indices
 
 
 def allocate_line_defense(

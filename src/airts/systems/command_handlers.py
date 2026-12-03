@@ -209,18 +209,21 @@ def modify_automation(simulation: Simulation, command: ModifyAutomationCommand) 
     production_target: PolygonRegion | PolylineTarget | None = None
     if command.target is not None:
         if automation.kind is AutomationKind.PATROL:
+            assert isinstance(automation.parameters, PatrolParameters)
+            entity_ids = tuple(automation.entity_ids)
             try:
                 waypoints = build_patrol_waypoints(command.target, simulation.game_map)
-                movement.validate_patrol_paths(simulation, tuple(automation.entity_ids), waypoints)
+                new_parameters = PatrolParameters(
+                    command.target, waypoints, auto_repair=automation.parameters.auto_repair
+                )
+                movement.validate_patrol_paths(simulation, entity_ids, new_parameters)
             except (ValueError, PathfindingError) as error:
                 return simulation._reject_validation(
                     "modify_automation",
                     ValidationFailure(ValidationPhase.PATH, error_reason(error), "target"),
                 )
-            indices = {entity_id: 0 for entity_id in automation.entity_ids}
-            assert isinstance(automation.parameters, PatrolParameters)
-            new_parameters = PatrolParameters(
-                command.target, waypoints, indices, auto_repair=automation.parameters.auto_repair
+            new_parameters.waypoint_indices = automation_runtime.initial_patrol_indices(
+                simulation, new_parameters, entity_ids
             )
         elif automation.kind is AutomationKind.DEFEND:
             existing_defend = defend_parameters(automation)
@@ -395,7 +398,13 @@ def modify_automation(simulation: Simulation, command: ModifyAutomationCommand) 
                 entity.move_target = None
                 entity.state = state_for_assignment(simulation, entity_id)
                 movement.reset_movement_liveness(entity)
-            if isinstance(new_parameters, DefendParameters) and isinstance(
+            if isinstance(new_parameters, PatrolParameters) and entity.repair_target_id is None:
+                entity.clear_recovery_request()
+                entity.path.clear()
+                entity.move_target = None
+                movement.reset_movement_liveness(entity)
+                simulation._movement_blocked.discard(entity_id)
+            elif isinstance(new_parameters, DefendParameters) and isinstance(
                 previous_parameters, DefendParameters
             ):
                 if previous_parameters.stations.get(entity_id) == new_parameters.stations.get(
@@ -409,7 +418,7 @@ def modify_automation(simulation: Simulation, command: ModifyAutomationCommand) 
                 entity.move_target = None
                 movement.reset_movement_liveness(entity)
             else:
-                simulation.entities[entity_id].clear_recovery_request()
+                entity.clear_recovery_request()
     if command.minimum_units is not None:
         reinforcement_parameters(automation).minimum_units = command.minimum_units
     if (
@@ -657,12 +666,16 @@ def create_patrol(simulation: Simulation, command: CreatePatrolCommand) -> Comma
         return simulation._reject_validation("create_patrol", failure)
     try:
         waypoints = build_patrol_waypoints(command.target, simulation.game_map)
-        movement.validate_patrol_paths(simulation, command.entity_ids, waypoints)
+        parameters = PatrolParameters(command.target, waypoints, auto_repair=command.auto_repair)
+        movement.validate_patrol_paths(simulation, command.entity_ids, parameters)
     except (ValueError, PathfindingError) as error:
         return simulation._reject_validation(
             "create_patrol",
             ValidationFailure(ValidationPhase.PATH, error_reason(error), "target"),
         )
+    parameters.waypoint_indices = automation_runtime.initial_patrol_indices(
+        simulation, parameters, command.entity_ids
+    )
     automation = automation_lifecycle.new_automation(
         simulation,
         AutomationKind.PATROL,
@@ -671,7 +684,7 @@ def create_patrol(simulation: Simulation, command: CreatePatrolCommand) -> Comma
         command.priority,
         command.original_instruction,
         list(command.entity_ids),
-        PatrolParameters(command.target, waypoints, auto_repair=command.auto_repair),
+        parameters,
     )
     failure = automation_lifecycle.validate_claims(
         simulation, automation, command.entity_ids, replace_existing=True

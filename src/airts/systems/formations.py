@@ -10,7 +10,7 @@ from airts.contracts.spatial import Point
 from airts.navigation.pathfinding import PathfindingError
 from airts.navigation.spatial_index import SpatialIndex
 from airts.systems import combat_geometry
-from airts.world._numeric import FloatArray
+from airts.world._numeric import FloatArray, IntArray
 from airts.world.entities import Entity
 
 if TYPE_CHECKING:
@@ -201,7 +201,11 @@ def return_target(entity: Entity) -> Point | None:
 
 
 def coordinate(
-    simulation: Simulation, entities: list[Entity], targets: FloatArray, speeds: FloatArray
+    simulation: Simulation,
+    entities: list[Entity],
+    targets: FloatArray,
+    speeds: FloatArray,
+    contact_cohorts: IntArray,
 ) -> None:
     """Use existing paths in constrictions; recover translated slots in clear final approaches."""
     groups: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -214,7 +218,7 @@ def coordinate(
         if e.order_queue and e.order_queue[0].formation_leg is not None:
             pending.add((e.formation_group, e.order_queue[0].formation_leg))
     obstacles = simulation._building_cells()
-    for key, indices in groups.items():
+    for cohort, (key, indices) in enumerate(groups.items(), start=1):
         if not any(entities[i].path for i in indices):
             continue
         step = min(float(speeds[i]) for i in indices)
@@ -225,6 +229,8 @@ def coordinate(
                 speeds[i] = 0
                 entities[i].no_progress_ticks = 0
             continue
+        for i in indices:
+            contact_cohorts[i] = cohort
         members = [entities[i] for i in indices]
         goal = members[0].formation_goal
         assert goal is not None

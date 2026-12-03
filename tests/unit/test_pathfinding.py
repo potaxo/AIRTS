@@ -438,6 +438,15 @@ def test_local_building_changes_reuse_only_untouched_frontiers() -> None:
     router.update_buildings(opened, wall)
     with pytest.raises(PathfindingError, match="NO_PATH"):
         router.recovery_path(far, goal, wall)
+    builds, expanded = router.field_build_count, router.expanded_cell_count
+    with pytest.raises(PathfindingError, match="NO_PATH"):
+        router.recovery_path(Point(17.5, 2.5), goal, wall)
+    assert (router.field_build_count, router.expanded_cell_count) == (builds, expanded)
+
+    router.update_buildings(wall, opened)
+    assert router.recovery_path(far, goal, opened) == RoutingService(game_map).shared_path(
+        far, goal, opened
+    )
 
 
 @pytest.mark.parametrize(
@@ -524,8 +533,15 @@ def test_shortcuts_require_disc_clearance_in_both_directions(
 def test_disc_shortcut_retains_a_one_cell_corridor(make_map: Callable[[int], GameMap]) -> None:
     router = RoutingService(make_map(1))
     blocked = frozenset((x, y) for x in range(12) for y in (4, 6))
-    assert router.disc_segment(Point(1.5, 5.5), Point(10.5, 5.5), blocked, 0.45)
-    assert not router.disc_segment(Point(1.5, 5.4), Point(10.5, 5.4), blocked, 0.45)
+    start, end = Point(1.5, 5.5), Point(10.5, 5.5)
+    assert router.disc_segment(start, end, blocked, 0.45)
+    assert router.segment_path(start, end, blocked, radius=0.45) == router.segment_path(
+        start, end, blocked
+    )
+    start, end = Point(1.5, 5.4), Point(10.5, 5.4)
+    assert not router.disc_segment(start, end, blocked, 0.45)
+    assert router.segment_path(start, end, blocked) is not None
+    assert router.segment_path(start, end, blocked, radius=0.45) is None
 
 
 def test_clearance_solver_respects_all_planes_and_speed() -> None:

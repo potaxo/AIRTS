@@ -351,6 +351,10 @@ def assign_produced_patroller(
     patrol = simulation.automations.get(parameters.patrol_automation_id or "")
     if patrol is None or patrol.status.terminal:
         waypoints = build_patrol_waypoints(target, simulation.game_map)
+        patrol_plan = PatrolParameters(target, waypoints, auto_repair=parameters.auto_repair)
+        patrol_plan.waypoint_indices = automation_runtime.initial_patrol_indices(
+            simulation, patrol_plan, (entity_id,)
+        )
         patrol = automation_lifecycle.new_automation(
             simulation,
             AutomationKind.PATROL,
@@ -359,7 +363,7 @@ def assign_produced_patroller(
             production.priority,
             production.original_instruction,
             [entity_id],
-            PatrolParameters(target, waypoints, auto_repair=parameters.auto_repair),
+            patrol_plan,
         )
         automation_assignments.activate(simulation, patrol, (entity_id,))
         parameters.patrol_automation_id = patrol.automation_id
@@ -367,10 +371,8 @@ def assign_produced_patroller(
     if entity_id not in patrol.entity_ids:
         patrol.entity_ids.append(entity_id)
     parameters_for_patrol = patrol_parameters(patrol)
-    parameters_for_patrol.waypoint_indices[entity_id] = (
-        0
-        if isinstance(target, PolylineTarget)
-        else (len(patrol.entity_ids) - 1) % len(parameters_for_patrol.waypoints)
+    parameters_for_patrol.waypoint_indices[entity_id] = (len(patrol.entity_ids) - 1) % len(
+        parameters_for_patrol.waypoints
     )
     automation_assignments.assign(simulation, entity_id, patrol)
     automation_runtime.initialize_runtime_entity(simulation, patrol, entity_id)

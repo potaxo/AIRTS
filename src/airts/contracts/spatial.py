@@ -91,6 +91,28 @@ class PolygonRegion:
 SpatialTarget = PointTarget | PolylineTarget | PolygonRegion
 
 
+@dataclass(frozen=True, slots=True)
+class Quadrant:
+    origin: Point
+    west: bool
+    north: bool
+
+    def contains(self, point: Point) -> bool:
+        return (point.x < self.origin.x) == self.west and (point.y < self.origin.y) == self.north
+
+
+@dataclass(frozen=True, slots=True)
+class HalfPlane:
+    origin: Point
+    normal: Point
+
+    def signed_offset(self, point: Point) -> float:
+        return (point.x - self.origin.x) * self.normal.x + (point.y - self.origin.y) * self.normal.y
+
+    def contains(self, point: Point) -> bool:
+        return self.signed_offset(point) >= 0
+
+
 def distance_to_target(point: Point, target: SpatialTarget) -> float:
     """Distance outside a point's disk, a route, or a polygon's filled area."""
 

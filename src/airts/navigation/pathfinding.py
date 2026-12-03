@@ -9,7 +9,7 @@ from math import ceil, floor, inf
 
 import numpy as np
 
-from airts.contracts.spatial import Point
+from airts.contracts.spatial import HalfPlane, Point, Quadrant
 from airts.world._numeric import (
     BoolArray,
     FloatArray,
@@ -136,7 +136,7 @@ class RoutingService:
         _connected_points(np.zeros((1, 1), dtype=np.int64), np.empty((0, 2)), np.empty((0, 2)))
         _extract_path(np.ones((1, 1)), np.full(1, -1, dtype=np.int64), 0)
         _segment_path(
-            self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0
+            self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0
         )
         _visible_waypoints(
             np.zeros((1, 5)),
@@ -154,7 +154,8 @@ class RoutingService:
         self._centers: dict[Cell, Point] = {}
         self._cells: dict[int, Cell] = {}
         self._arrival_goal_cache: OrderedDict[
-            tuple[Point, float, float, frozenset[Cell]], tuple[Point, ...]
+            tuple[Point, float, float, frozenset[Cell], Quadrant | HalfPlane | None],
+            tuple[Point, ...],
         ] = OrderedDict()
         self._prepared_goals: _PreparedGoals | None = None
 
@@ -190,10 +191,16 @@ class RoutingService:
         self._fields.update(retained)
 
     def arrival_goals(
-        self, anchor: Point, distance: float, radius: float, blocked: frozenset[Cell]
+        self,
+        anchor: Point,
+        distance: float,
+        radius: float,
+        blocked: frozenset[Cell],
+        *,
+        approach: Quadrant | HalfPlane | None = None,
     ) -> tuple[Point, ...]:
         """Bounded, body-clear entry points for an arrival disk; mobile occupancy is local."""
-        key = anchor, distance, radius, blocked
+        key = anchor, distance, radius, blocked, approach
         cached = self._arrival_goal_cache.get(key)
         if cached is not None:
             self._arrival_goal_cache.move_to_end(key)
@@ -216,6 +223,7 @@ class RoutingService:
                     point
                     for point in candidates
                     if point.distance_to(anchor) <= distance + 1e-9
+                    and (approach is None or approach.contains(point))
                     and self.disc_segment(point, point, blocked, radius)
                 },
                 key=lambda point: (point.distance_to(anchor), point.y, point.x),
@@ -299,6 +307,7 @@ class RoutingService:
         maximum_cost: float = 1.0,
         initial_cost: float = 0.0,
         initial_correction: float = 0.0,
+        radius: float = 0.0,
     ) -> PathResult | None:
         """Check, collect and cost a segment once, continuing an ordered prefix sum."""
         indices, cost = _segment_path(
@@ -311,6 +320,7 @@ class RoutingService:
             maximum_cost,
             initial_cost,
             initial_correction,
+            radius,
         )
         if not len(indices):
             return None
@@ -422,6 +432,7 @@ class RoutingService:
             inf,
             float(prefixes[last, 0]),
             float(prefixes[last, 1]),
+            0.0,
         )
         assert len(branch_cells), "certified group branch must remain passable"
         cells = self._path_cells(indices[: last + 1].tolist() + branch_cells[1:].tolist())
@@ -595,6 +606,11 @@ class RoutingService:
         ):
             raise RouteDeferred
         directed = field is None and single_use
+        if directed and (regions := self._connected_regions.get(blocked)) is not None:
+            width = game_map.width
+            start_region = regions[start_cell[1], start_cell[0]]
+            if all(regions[index // width, index % width] != start_region for index in points):
+                raise PathfindingError("NO_PATH")
         if field is None:
             field = self._build_field(key[0])
             if not directed:
@@ -624,6 +640,10 @@ class RoutingService:
                 allowance.search_remaining = max(0, allowance.search_remaining - expanded)
         cost = float(costs[index])
         if cost == inf:
+            if directed:
+                # A failed one-off field is discarded. Keep exact connectivity so later
+                # recovery attempts on this obstacle snapshot can avoid repeating it.
+                self._connection_regions(blocked)
             raise PathfindingError("NO_PATH")
         indices, prefix_costs = _extract_path(self._cost_grid, following, index)
         goal = points[int(indices[-1])]
@@ -770,6 +790,7 @@ def _segment_path(
     maximum_cost: float,
     initial_cost: float,
     initial_correction: float,
+    radius: float,
 ) -> tuple[IntArray, float]:
     height, width = costs.shape
     empty = np.empty(0, dtype=np.int64)
@@ -810,6 +831,8 @@ def _segment_path(
         total = cost + value
         correction += (cost - total) + value if abs(cost) >= abs(value) else (value - total) + cost
         cost = total
+    if radius and not _disc_clear(blocked, ax, ay, bx, by, radius):
+        return empty, 0.0
     return cells[:size], cost + correction
 
 

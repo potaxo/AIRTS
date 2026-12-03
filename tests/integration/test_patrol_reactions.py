@@ -8,7 +8,7 @@ from tests.integration.recovery_checks import RecoveryChecks
 
 from airts.adapters.persistence import PersistenceError, load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
-from airts.contracts.automations import patrol_arrival_radius, patrol_parameters
+from airts.contracts.automations import AutomationStatus, patrol_arrival_radius, patrol_parameters
 from airts.contracts.commands import (
     CancelAutomationCommand,
     CreatePatrolCommand,
@@ -35,7 +35,13 @@ from airts.world.entities import UnitState
 from airts.world.map import load_map_data
 
 
-def patrol_simulation(kind: str = "scout", *, enemy_x: float = 11.5) -> Simulation:
+def patrol_simulation(
+    kind: str = "scout",
+    *,
+    enemy_x: float = 11.5,
+    building_kind: str = "resource_generator",
+    building_owner: str = "player",
+) -> Simulation:
     return Simulation(
         load_map_data(
             {
@@ -54,8 +60,8 @@ def patrol_simulation(kind: str = "scout", *, enemy_x: float = 11.5) -> Simulati
                     },
                     {
                         "id": "building",
-                        "kind": "resource_generator",
-                        "owner": "player",
+                        "kind": building_kind,
+                        "owner": building_owner,
                         "position": [12, 8],
                     },
                 ],
@@ -101,9 +107,19 @@ def obstructed_patrol(
     return simulation, ids, PolylineTarget((Point(8.5, 15.5), Point(24.5, 15.5), Point(40.5, 15.5)))
 
 
+# Rock and water share impassable routing, so use one terrain per route shape.
 @pytest.mark.parametrize("count", [1, 48])
-@pytest.mark.parametrize("obstacle", ["rock", "water", "building", "occupied"])
-@pytest.mark.parametrize("area", [False, True], ids=["line", "area"])
+@pytest.mark.parametrize(
+    ("area", "obstacle"),
+    [
+        pytest.param(False, "rock", id="line-rock"),
+        pytest.param(False, "building", id="line-building"),
+        pytest.param(False, "occupied", id="line-occupied"),
+        pytest.param(True, "water", id="area-water"),
+        pytest.param(True, "building", id="area-building"),
+        pytest.param(True, "occupied", id="area-occupied"),
+    ],
+)
 def test_patrol_visits_nearby_areas_when_exact_vertices_are_blocked(
     count: int, obstacle: str, area: bool
 ) -> None:
@@ -114,52 +130,58 @@ def test_patrol_visits_nearby_areas_when_exact_vertices_are_blocked(
         else route
     )
     result = simulation.execute(CreatePatrolCommand(ids, target))
-    assert result.accepted, result.reason
-    parameters = patrol_parameters(simulation.automations[result.automation_id or ""])
+    assert result.accepted and result.automation_id is not None, result.reason
+    patrol = simulation.automations[result.automation_id]
+    parameters = patrol_parameters(patrol)
+    radius = max(collision_radius(simulation.entities[key].kind) for key in ids)
+    # A crowded leg can advance within twice its arrival radius under the stall rule.
+    arrival_scale = 2 if count > 1 else 1
     arrivals = tuple(
-        (
-            point,
-            patrol_arrival_radius(parameters.waypoints, index, 0.3, count)
-            * (2 if count > 1 else 1),
+        (point, arrival.radius * arrival_scale)
+        for point, arrival in zip(
+            parameters.waypoints,
+            parameters.arrival_areas(radius, count, simulation.game_map),
+            strict=True,
         )
-        for index, point in enumerate(parameters.waypoints)
     )
-    members = tuple(key for key, entity in simulation.entities.items() if entity.is_movable)
-    oracle = RecoveryChecks(simulation, members)
-    before = np.array(
-        [
-            (simulation.entities[key].position.x, simulation.entities[key].position.y)
-            for key in members
-        ]
-    )
+    members = tuple(entity for entity in simulation.entities.values() if entity.is_movable)
+    patrollers = tuple(simulation.entities[key] for key in ids)
+    oracle = RecoveryChecks(simulation, tuple(entity.entity_id for entity in members))
+    before = np.array([(entity.position.x, entity.position.y) for entity in members])
+    clearances = tuple(collision_radius(entity.kind) - 1e-8 for entity in members)
     visited: dict[str, set[int]] = {key: set() for key in ids}
     blocked = simulation._building_cells()
     for _ in range(max(600, len(arrivals) * 50)):
-        previous = {key: simulation.entities[key].position for key in members}
+        previous = tuple(entity.position for entity in members)
         before, _ = oracle.advance(before)
-        for key in members:
-            entity = simulation.entities[key]
-            assert simulation._routes.disc_segment(
-                previous[key], entity.position, blocked, collision_radius(entity.kind) - 1e-8
-            )
-        for key in ids:
+        for entity, start, clearance in zip(members, previous, clearances, strict=True):
+            assert simulation._routes.disc_segment(start, entity.position, blocked, clearance)
+        for entity in patrollers:
+            member_visits = visited[entity.entity_id]
             for index, (point, distance) in enumerate(arrivals):
-                if simulation.entities[key].position.distance_to(point) <= distance + 1e-9:
-                    visited[key].add(index)
+                if index not in member_visits and entity.position.distance_to(point) <= (
+                    distance + 1e-9
+                ):
+                    member_visits.add(index)
         assert simulation.automation_route_count <= Simulation.TOTAL_AUTOMATION_ROUTE_BUDGET
     assert all(len(points) == len(arrivals) for points in visited.values()), visited
-    assert simulation.automations[result.automation_id or ""].status.value == "active"
+    assert patrol.status is AutomationStatus.ACTIVE
     assert simulation.navigation_field_build_count <= 2 * len(parameters.waypoints)
     if obstacle == "occupied":
         assert simulation.entities["obstacle"].state is UnitState.HOLDING
 
 
-def test_blocked_patrol_regions_modify_save_and_replay(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rectangle", [False, True], ids=["line", "rectangle"])
+def test_blocked_patrol_regions_modify_save_and_replay(tmp_path: Path, rectangle: bool) -> None:
     simulation, ids, route = obstructed_patrol(3, "building")
     result = simulation.execute(CreatePatrolCommand(ids, PointTarget(Point(8, 8))))
+    simulation.advance()
+    assert all(simulation.entities[key].path for key in ids)
+    target = rectangle_region(Point(24.5, 15.5), Point(40.5, 27.5)) if rectangle else route
     assert simulation.execute(
-        ModifyAutomationCommand(result.automation_id or "", target=route)
+        ModifyAutomationCommand(result.automation_id or "", target=target)
     ).accepted
+    assert all(not simulation.entities[key].path for key in ids)
     simulation.advance(30)
     destination = tmp_path / "nearby-patrol.json"
     save_simulation(simulation, destination)
@@ -192,6 +214,51 @@ def test_patrol_rejects_unreachable_regions_without_taking_control() -> None:
     )
     assert not rejected.accepted and "NO_PATH_TO_PATROL_AREA" in rejected.reason
     assert not isolated.assignments
+
+
+@pytest.mark.parametrize("narrow", [False, True], ids=["open", "one-cell-corridor"])
+def test_line_patrol_uses_two_sides_when_the_terrain_allows_it(narrow: bool) -> None:
+    simulation = Simulation(
+        load_map_data(
+            {
+                "id": "patrol_lanes",
+                "name": "Patrol lanes",
+                "width": 30,
+                "height": 16,
+                "terrain": {
+                    "default": "water" if narrow else "grass",
+                    "rectangles": [[0, 8, 30, 1, "grass"]] if narrow else [],
+                },
+                "entities": [
+                    {"id": "west", "kind": "scout", "position": [8.5, 8.5]},
+                    {"id": "east", "kind": "scout", "position": [20.5, 8.5]},
+                ],
+            }
+        )
+    )
+    route = PolylineTarget((Point(4.5, 8.5), Point(24.5, 8.5)))
+    result = simulation.execute(CreatePatrolCommand(("west", "east"), route))
+    assert result.accepted, result.reason
+    simulation.advance()
+    east = simulation.entities["east"].move_target
+    west = simulation.entities["west"].move_target
+    assert east is not None and east.x > 20.5
+    assert west is not None and west.x < 8.5
+    if narrow:
+        assert west.y == east.y == 8.5
+    else:
+        assert west.y < 8.5 < east.y
+        crossings: dict[str, set[bool]] = {"west": set(), "east": set()}
+        for _ in range(240):
+            before = {key: simulation.entities[key].position for key in crossings}
+            simulation.advance()
+            for key, directions in crossings.items():
+                position = simulation.entities[key].position
+                if (before[key].x < 15) != (position.x < 15):
+                    heading_east = position.x > before[key].x
+                    assert (position.y > 8.5) == heading_east
+                    directions.add(heading_east)
+        assert all(directions == {False, True} for directions in crossings.values())
 
 
 @pytest.mark.parametrize("count", [48, 96])
@@ -383,18 +450,18 @@ def test_builder_encounters_repairs_and_resumes_interrupted_leg(tmp_path: Path) 
 
 @pytest.mark.parametrize("ineligible", ["healthy", "enemy", "unfinished", "mobile"])
 def test_builder_patrol_only_repairs_eligible_buildings(ineligible: str) -> None:
-    simulation = patrol_simulation("builder")
+    simulation = patrol_simulation(
+        "builder",
+        building_kind="factory" if ineligible == "unfinished" else "resource_generator",
+        building_owner="enemy" if ineligible == "enemy" else "player",
+    )
     building = simulation.entities["building"]
-    building.health -= 20
-    if ineligible == "healthy":
-        building.health = building.kind.profile.max_health
-    elif ineligible == "enemy":
-        building.owner_id = "enemy"
-    elif ineligible == "unfinished":
-        building.construction_progress = 50
-    else:
+    if ineligible in {"enemy", "unfinished"}:
+        building.health -= 20
+    if ineligible == "unfinished":
+        building.construction_progress = 0.5
+    elif ineligible == "mobile":
         simulation.entities["unit"].health -= 20
-        building.health = building.kind.profile.max_health
     assert simulation.execute(CreatePatrolCommand(("unit",), ROUTE)).accepted
     simulation.advance(80)
     assert simulation.entities["unit"].repair_target_id is None

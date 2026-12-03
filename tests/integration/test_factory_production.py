@@ -21,6 +21,7 @@ from airts.contracts.automations import (
     AutomationStatus,
     DefendParameters,
     ProductionParameters,
+    patrol_parameters,
 )
 from airts.contracts.commands import (
     CancelAutomationCommand,
@@ -104,6 +105,21 @@ def test_finite_production_completes_with_deterministic_ids_and_releases_factory
     assert automation.parameters.produced_entity_ids == ["scout_001", "scout_002"]
     assert all(entity_id in simulation.entities for entity_id in ("scout_001", "scout_002"))
     assert "factory" not in simulation.assignments
+
+
+def test_factory_first_patroller_joins_the_nearest_rectangle_corner() -> None:
+    simulation = Simulation(runtime_map())
+    target = rectangle_region(Point(8, 2), Point(20, 6))
+    created = simulation.execute(
+        CreateProductionCommand("factory", EntityKind.SCOUT, 1, patrol_target=target)
+    )
+    assert created.accepted, created.reason
+    simulation.advance(EntityKind.SCOUT.profile.production_ticks)
+
+    patrol = simulation.automations[simulation.assignments["scout_001"]]
+    parameters = patrol_parameters(patrol)
+    assert parameters.waypoints == target.points
+    assert parameters.waypoint_indices["scout_001"] == 3
 
 
 def test_continuous_factory_production_assigns_units_to_compact_area_defense() -> None:

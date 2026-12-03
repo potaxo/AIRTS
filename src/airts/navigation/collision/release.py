@@ -170,7 +170,8 @@ def _release_contacts(
     opening_targets: FloatArray,
     strong: BoolArray,
     pressure: BoolArray,
-    relay_pressure: bool,
+    relaying: BoolArray,
+    contact_cohorts: IntArray | None,
 ) -> tuple[FloatArray, int]:
     """Construct a feasible *joint* seed for compressed contact components.
 
@@ -181,7 +182,7 @@ def _release_contacts(
     """
     size = len(positions)
     seed = np.zeros_like(positions)
-    if not relay_pressure and not bool(np.any(depths > 1e-8)) and not bool(demands.any()):
+    if not bool(relaying.any()) and not bool(np.any(depths > 1e-8)) and not bool(demands.any()):
         return seed, 0
     component_heads = np.full(size, -1, dtype=np.int64)
     component_links = np.full(size, -1, dtype=np.int64)
@@ -193,6 +194,8 @@ def _release_contacts(
             component_tails[root] = key
         component_links[key], component_heads[root] = component_heads[root], key
         component_sizes[root] += 1
+        if relaying[key]:
+            relaying[root] = True
     # Discover the fringe only for regions that actually need release. Ordinary
     # travel prediction retains its contact-sized neighborhood. A finite queue
     # admits each body once, including all members of a newly joined component;
@@ -201,8 +204,8 @@ def _release_contacts(
     queued = np.zeros(size, dtype=np.bool_)
     pending = 0
     for key in range(size):
-        root = parents[key]
-        if depths[root] > 1e-8 or demands[root]:
+        root = _root(parents, key)
+        if depths[root] > 1e-8 or demands[root] or relaying[root]:
             queue[pending], queued[key] = key, True
             pending += 1
     cursor = 0
@@ -250,6 +253,7 @@ def _release_contacts(
             parents[joined] = root
             depths[root] = max(depths[first], depths[second], clearance)
             demands[root] = demands[first] or demands[second]
+            relaying[root] = relaying[first] or relaying[second]
             minimum_distances[root] = min(
                 minimum_distances[first],
                 minimum_distances[second],
@@ -266,18 +270,22 @@ def _release_contacts(
     center_planes = np.empty((size * static_capacity, 3), dtype=np.float64)
     for root in range(size):
         release_needed = depths[root] > 1e-8 or demands[root]
-        push_queue = relay_pressure and depths[root] <= 1e-8 and component_sizes[root] >= 3
+        push_queue = relaying[root] and depths[root] <= 1e-8 and component_sizes[root] >= 3
         if parents[root] != root or not (release_needed or push_queue):
             continue
         center_x = center_y = 0.0
         openings = 0
         drivers = 0
+        cohort = 0 if contact_cohorts is None else contact_cohorts[component_heads[root]]
+        same_cohort = cohort != 0
         driver = -1
         member = component_heads[root]
         while member != -1:
             if strong[member]:
                 drivers += 1
                 driver = member
+            if same_cohort and contact_cohorts is not None and contact_cohorts[member] != cohort:
+                same_cohort = False
             if opening_leaders[member]:
                 center_x += positions[member, 0] * 2 - opening_targets[member, 0]
                 center_y += positions[member, 1] * 2 - opening_targets[member, 1]
@@ -307,6 +315,9 @@ def _release_contacts(
             work[1] += 1
             continue
         if not release_needed:
+            continue
+        if depths[root] <= 1e-8 and openings == 0 and not same_cohort:
+            # An explicit formation can recover its layout within its own cohort.
             continue
         work[1] += 1
         if openings == 1 and drivers == 0 and depths[root] <= 1e-8:

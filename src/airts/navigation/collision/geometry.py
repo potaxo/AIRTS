@@ -106,8 +106,10 @@ def _pair_normal(
 ) -> tuple[float, float, float]:
     px = positions[first, 0] - positions[second, 0]
     py = positions[first, 1] - positions[second, 1]
-    length = hypot(px, py)
-    if length > 1e-9:
+    squared = px * px + py * py
+    if squared > 1e-18:
+        # Map positions have bounded coordinates, so squaring cannot overflow.
+        length = sqrt(squared)
         return px / length, py / length, length
     # Stable ID indices supply an antisymmetric normal even at identical coordinates.
     px = identity_directions[first, 0] - identity_directions[second, 0]

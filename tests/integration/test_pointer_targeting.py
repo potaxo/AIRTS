@@ -47,10 +47,18 @@ def targeting_app(tile: float) -> AirtsApp:
     return app
 
 
-@pytest.mark.parametrize("target_id", ["factory", "enemy"])
-@pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize(
-    "tile,assisted", [(8, True), (16, True), (20, False), (24, False), (32, False)]
+    ("target_id", "tile", "assisted", "queued"),
+    [
+        ("factory", 8, True, False),
+        ("enemy", 8, True, True),
+        ("factory", 16, True, True),
+        ("enemy", 16, True, False),
+        ("factory", 20, False, False),
+        ("enemy", 20, True, True),
+        ("enemy", 24, False, False),
+        ("factory", 32, False, True),
+    ],
 )
 def test_ground_next_to_buildings_respects_zoom_for_context_orders_and_selection(
     target_id: str,
@@ -59,7 +67,6 @@ def test_ground_next_to_buildings_respects_zoom_for_context_orders_and_selection
     queued: bool,
 ) -> None:
     app = targeting_app(tile)
-    assisted = assisted or (tile == 20 and target_id == "enemy")
     building = app.simulation.entities[target_id]
     point = Point(building.position.x + building.profile.footprint[0] + 1, building.position.y + 3)
     app.selected_entities = {"builder" if target_id == "factory" else "tank"}

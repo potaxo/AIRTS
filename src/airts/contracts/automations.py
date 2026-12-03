@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import ceil, floor, sqrt
+from functools import lru_cache
+from itertools import accumulate, pairwise
+from math import sqrt
 
 from airts.contracts.spatial import (
+    HalfPlane,
     Point,
     PointTarget,
     PolygonRegion,
     PolylineTarget,
+    Quadrant,
     SpatialTarget,
     target_to_dict,
 )
@@ -88,6 +93,39 @@ class PatrolParameters:
     waypoints: tuple[Point, ...]
     waypoint_indices: dict[str, int] = field(default_factory=dict)
     auto_repair: bool = False
+    follows_rectangle_corners: bool = field(init=False, repr=False, compare=False)
+    uses_corner_quadrants: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.follows_rectangle_corners = len(
+            self.waypoints
+        ) == 4 and self.waypoints == _rectangle_patrol_corners(self.target)
+        self.uses_corner_quadrants = (
+            self.follows_rectangle_corners
+            or (
+                isinstance(self.target, PointTarget)
+                and self.waypoints == _point_patrol_corners(self.target)
+            )
+            or (
+                isinstance(self.target, PolylineTarget)
+                and self.target.points[0] == self.target.points[-1]
+                and _rectangle_corners(self.waypoints) is not None
+            )
+        )
+
+    def arrival_areas(
+        self, body_radius: float, member_count: int, game_map: GameMap
+    ) -> tuple[PatrolArrival, ...]:
+        return _patrol_arrival_areas(
+            self.waypoints,
+            body_radius,
+            member_count,
+            game_map.width,
+            game_map.height,
+            self.uses_corner_quadrants,
+            isinstance(self.target, PointTarget),
+            isinstance(self.target, PolylineTarget),
+        )
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -472,22 +510,22 @@ def build_patrol_waypoints(target: SpatialTarget, game_map: GameMap) -> tuple[Po
         center = target.point
         if not game_map.contains(center):
             raise ValueError("patrol point lies outside the map")
-        radius = target.radius
-        candidates = (
-            Point(center.x, center.y - radius),
-            Point(center.x + radius, center.y),
-            Point(center.x, center.y + radius),
-            Point(center.x - radius, center.y),
+        candidates = tuple(
+            point for point in _point_patrol_corners(target) if game_map.contains(point)
         )
+        return candidates or (center,)
     elif isinstance(target, PolylineTarget):
         if any(not game_map.contains(point) for point in target.points):
             raise ValueError("patrol line contains an invalid waypoint")
-        reverse_interior = tuple(reversed(target.points[1:-1]))
-        candidates = target.points + reverse_interior
+        points = (
+            target.points[0],
+            *(end for start, end in pairwise(target.points) if start != end),
+        )
+        candidates = points[:-1] if points[0] == points[-1] else points + points[-2:0:-1]
     else:
         if any(not game_map.contains(point) for point in target.points):
             raise ValueError("patrol area extends outside the map")
-        candidates = _area_waypoints(target)
+        candidates = _rectangle_patrol_corners(target) or _area_waypoints(target)
     waypoints = tuple(point for point in candidates if game_map.contains(point))
     if not waypoints:
         raise ValueError("patrol target contains no in-map waypoints")
@@ -507,6 +545,86 @@ def patrol_arrival_radius(
     minimum = max(0.75, unit_radius * 2 + 0.12, unit_radius * sqrt(unit_count) * 1.5)
     ordinary = max(2.0, minimum)
     return min(ordinary, max(minimum, min(separations) * 0.35)) if separations else ordinary
+
+
+def _patrol_corner_quadrants(
+    waypoints: tuple[Point, ...],
+    arrival_radius: float,
+    width: int,
+    height: int,
+    *,
+    point_loop: bool,
+) -> tuple[Quadrant, ...]:
+    """Give tightly spaced corners room to turn away from the center of the crowd."""
+    first, _, opposite, _ = waypoints
+    half_width = (opposite.x - first.x) / 2
+    half_height = (opposite.y - first.y) / 2
+    center_x, center_y = first.x + half_width, first.y + half_height
+    spacing = 0.75 if point_loop else 0.65
+    gap_x = max(0.0, arrival_radius - half_width) * spacing
+    gap_y = max(0.0, arrival_radius - half_height) * spacing
+    west = max(0.51, center_x - gap_x)
+    east = min(width - 0.5, center_x + gap_x)
+    north = max(0.51, center_y - gap_y)
+    south = min(height - 0.5, center_y + gap_y)
+    return (
+        Quadrant(Point(west, north), west=True, north=True),
+        Quadrant(Point(east, north), west=False, north=True),
+        Quadrant(Point(east, south), west=False, north=False),
+        Quadrant(Point(west, south), west=True, north=False),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PatrolArrival:
+    radius: float
+    approach: Quadrant | HalfPlane | None = None
+
+
+@lru_cache(maxsize=128)
+def _patrol_arrival_areas(
+    waypoints: tuple[Point, ...],
+    body_radius: float,
+    member_count: int,
+    width: int,
+    height: int,
+    corner_quadrants: bool,
+    point_loop: bool,
+    line: bool,
+) -> tuple[PatrolArrival, ...]:
+    if corner_quadrants:
+        corners = _rectangle_corners(waypoints)
+        assert corners is not None
+        radius = patrol_arrival_radius(waypoints, 0, body_radius, member_count)
+        quadrants = dict(
+            zip(
+                corners,
+                _patrol_corner_quadrants(corners, radius, width, height, point_loop=point_loop),
+                strict=True,
+            )
+        )
+        return tuple(PatrolArrival(radius, quadrants[anchor]) for anchor in waypoints)
+    areas = []
+    for index, anchor in enumerate(waypoints):
+        radius = patrol_arrival_radius(waypoints, index, body_radius, member_count)
+        previous = waypoints[index - 1]
+        distance = previous.distance_to(anchor)
+        approach = None
+        if distance > 0:
+            dx, dy = (anchor.x - previous.x) / distance, (anchor.y - previous.y) / distance
+            if line:
+                # Map y increases downwards. Travel in either direction keeps to the right.
+                offset = min(radius * 0.5, max(0.8, body_radius * 2))
+                approach = HalfPlane(
+                    Point(anchor.x - dy * offset, anchor.y + dx * offset), Point(-dy, dx)
+                )
+            elif distance < 2 * radius:
+                # Overlapping areas still require passing the midpoint of each leg.
+                approach = HalfPlane(
+                    Point((anchor.x + previous.x) / 2, (anchor.y + previous.y) / 2), Point(dx, dy)
+                )
+        areas.append(PatrolArrival(radius, approach))
+    return tuple(areas)
 
 
 def target_center(target: SpatialTarget) -> Point:
@@ -639,27 +757,49 @@ def target_contains(target: SpatialTarget, point: Point) -> bool:
     return any(point.distance_to(candidate) <= 0.75 for candidate in target.points)
 
 
+def _rectangle_patrol_corners(target: SpatialTarget) -> tuple[Point, ...] | None:
+    return _rectangle_corners(target.points) if isinstance(target, PolygonRegion) else None
+
+
+def _rectangle_corners(points: tuple[Point, ...]) -> tuple[Point, ...] | None:
+    if len(points) != 4:
+        return None
+    first, _, opposite, _ = points
+    if first.x == opposite.x or first.y == opposite.y:
+        return None
+    left, right = sorted((first.x, opposite.x))
+    top, bottom = sorted((first.y, opposite.y))
+    corners = (Point(left, top), Point(right, top), Point(right, bottom), Point(left, bottom))
+    return corners if set(points) == set(corners) else None
+
+
+def _point_patrol_corners(target: PointTarget) -> tuple[Point, ...]:
+    x, y = target.point.x, target.point.y
+    offset = target.radius / sqrt(2)
+    return (
+        Point(x - offset, y - offset),
+        Point(x + offset, y - offset),
+        Point(x + offset, y + offset),
+        Point(x - offset, y + offset),
+    )
+
+
 def _area_waypoints(region: PolygonRegion, maximum: int = 24) -> tuple[Point, ...]:
-    minimum_x = floor(min(point.x for point in region.points))
-    maximum_x = ceil(max(point.x for point in region.points))
-    minimum_y = floor(min(point.y for point in region.points))
-    maximum_y = ceil(max(point.y for point in region.points))
-    rows: list[Point] = []
-    for row_index, y in enumerate(range(minimum_y, maximum_y)):
-        row = [
-            Point(x + 0.5, y + 0.5)
-            for x in range(minimum_x, maximum_x)
-            if region.contains(Point(x + 0.5, y + 0.5))
-        ]
-        if row_index % 2:
-            row.reverse()
-        rows.extend(row)
-    if not rows:
-        return (region.centroid,)
-    if len(rows) <= maximum:
-        return tuple(rows)
-    step = (len(rows) - 1) / (maximum - 1)
-    return tuple(rows[round(index * step)] for index in range(maximum))
+    points = region.points if region.signed_area > 0 else region.points[::-1]
+    first = min(range(len(points)), key=lambda index: (points[index].y, points[index].x))
+    points = points[first:] + points[:first]
+    if len(points) <= maximum:
+        return points
+    distances = (
+        0.0,
+        *accumulate(start.distance_to(end) for start, end in pairwise((*points, points[0]))),
+    )
+    # Reserve a vertex per sample, even when one long edge spans several samples.
+    indices = [0]
+    for sample in range(1, maximum):
+        index = bisect_left(distances, distances[-1] * sample / maximum)
+        indices.append(max(indices[-1] + 1, min(index, len(points) - maximum + sample)))
+    return tuple(points[index] for index in indices)
 
 
 def patrol_parameters(automation: Automation) -> PatrolParameters:
