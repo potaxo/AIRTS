@@ -80,9 +80,9 @@ Spatial buckets, numeric scratch, contact graphs/directions/leaders, navigation 
 diagnostics and unfinished-automation query indexes rebuild from authoritative state. Presentation
 history is not saved. Mobile bodies may share occupancy cells; real buildings remain exclusive.
 Movement feedback masks/work lists and AI decision-position batches are derived scratch as well.
-Reusable dynamic movement records and cached mobile profile rows rebuild from entities after load;
-they add no saved fields or second authoritative copy of movement state. This input-pipeline change
-retains the existing save/replay tags and diagnostic policy.
+Reusable dynamic movement records, cached mobile profile rows and original-position neighbor rows
+rebuild from live state after load. They add no saved fields or second authoritative copy of
+movement state. The save/replay tags and diagnostic policy stay the same.
 Restoration shares equal immutable entity path/recovery waypoints within a load; each entity keeps
 its own mutable path list. No process-wide point cache or coordinate approximation is introduced.
 Large file loads drain decoding garbage after restoration at the load boundary; automatic GC

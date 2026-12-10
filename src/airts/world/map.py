@@ -381,16 +381,21 @@ class OccupancyGrid:
         cells: frozenset[Cell],
         allowed_conflicts: frozenset[str] = frozenset(),
     ) -> None:
-        if entity_id not in self._entity_cells:
+        previous = self._entity_cells.get(entity_id)
+        if previous is None:
             raise OccupancyError(f"entity is not placed: {entity_id}")
-        if self._entity_cells[entity_id] == cells:
+        if previous == cells:
             return
         self._validate_available(entity_id, cells, allowed_conflicts)
-        self.remove(entity_id)
+        self._clear_cells(entity_id, previous)
         self._set_cells(entity_id, cells)
 
     def remove(self, entity_id: str) -> None:
-        cells = self._entity_cells.pop(entity_id, frozenset())
+        cells = self._entity_cells.pop(entity_id, None)
+        if cells is not None:
+            self._clear_cells(entity_id, cells)
+
+    def _clear_cells(self, entity_id: str, cells: frozenset[Cell]) -> None:
         for cell in cells:
             occupants = self._cells[cell]
             occupants.remove(entity_id)
@@ -435,13 +440,12 @@ class OccupancyGrid:
         for cell in cells:
             if not (0 <= cell[0] < self.width and 0 <= cell[1] < self.height):
                 raise OccupancyError(f"cell outside occupancy grid: {cell}")
-            conflicts = tuple(
-                occupant_id
-                for occupant_id in self._cells.get(cell, ())
-                if occupant_id != entity_id and occupant_id not in allowed_conflicts
-            )
-            if conflicts:
-                conflict = min(conflicts)
+            conflict = None
+            for occupant_id in self._cells.get(cell, ()):
+                if occupant_id != entity_id and occupant_id not in allowed_conflicts:
+                    if conflict is None or occupant_id < conflict:
+                        conflict = occupant_id
+            if conflict is not None:
                 raise OccupancyError(f"cell {cell} is occupied by {conflict}")
 
     def _set_cells(self, entity_id: str, cells: frozenset[Cell]) -> None:

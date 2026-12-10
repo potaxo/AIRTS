@@ -768,8 +768,11 @@ def _assign_squads(decision: _Decision) -> None:
     for index, squad in enumerate(waiting):
         if not squad.entity_ids:
             continue
-        for other in waiting[index + 1 :]:
-            if not other.entity_ids or len(squad.entity_ids) >= MAX_SQUAD_SIZE:
+        for other_index in range(index + 1, len(waiting)):
+            if len(squad.entity_ids) >= MAX_SQUAD_SIZE:
+                break
+            other = waiting[other_index]
+            if not other.entity_ids:
                 continue
             if (squad.phase, squad.target_id) != (other.phase, other.target_id):
                 continue
@@ -798,33 +801,35 @@ def _assign_squads(decision: _Decision) -> None:
     while available and len(memory.reserve.entity_ids) < reserve_size:
         memory.reserve.entity_ids.append(available.pop(0).entity_id)
     _forget_squad(decision, memory.reserve)
-    for unit in available:
-        gathering_squad = next(
-            (
-                squad
-                for squad in memory.squads
-                if (
-                    squad.phase in {SquadPhase.GATHERING, SquadPhase.RETREATING}
-                    or mobilized
-                    and squad.phase is SquadPhase.ADVANCING
-                )
-                and len(squad.entity_ids) < MAX_SQUAD_SIZE
-                and _squad_center(decision, squad).distance_to(unit.position) <= 2 * ARMY_RADIUS
-                and (
-                    not memory.field_armies
-                    or decision.simulation._routes.disc_segment(
-                        unit.position,
-                        _squad_center(decision, squad),
-                        decision.simulation._building_cells(),
-                        unit.profile.collision_radius,
-                    )
-                )
-            ),
-            None,
+    if not available:
+        return
+    recruiting = [
+        squad
+        for squad in memory.squads
+        if len(squad.entity_ids) < MAX_SQUAD_SIZE
+        and (
+            squad.phase in {SquadPhase.GATHERING, SquadPhase.RETREATING}
+            or mobilized
+            and squad.phase is SquadPhase.ADVANCING
         )
-        if gathering_squad is None:
+    ]
+    obstacles = decision.simulation._building_cells() if memory.field_armies else None
+    for unit in available:
+        for index, gathering_squad in enumerate(recruiting):
+            center = _squad_center(decision, gathering_squad)
+            if center.distance_to(unit.position) > 2 * ARMY_RADIUS:
+                continue
+            if obstacles is not None and not simulation._routes.disc_segment(
+                unit.position, center, obstacles, unit.profile.collision_radius
+            ):
+                continue
+            if len(gathering_squad.entity_ids) == MAX_SQUAD_SIZE - 1:
+                recruiting.pop(index)
+            break
+        else:
             gathering_squad = Squad(phase_tick=simulation.tick)
             memory.squads.append(gathering_squad)
+            recruiting.append(gathering_squad)
         gathering_squad.entity_ids.append(unit.entity_id)
         _forget_squad(decision, gathering_squad)
 
@@ -1431,42 +1436,41 @@ def _organize_field_armies(decision: _Decision) -> None:
             )
             available.remove(seed)
             memory.field_armies.append(FieldArmy([seed]))
-    strengths = [
-        sum(force_strength(_members(decision, squad)) for squad in army.squads)
-        for army in memory.field_armies
-    ]
-    desired = (
-        sum(strengths) + sum(force_strength(_members(decision, squad)) for squad in available)
-    ) / FIELD_ARMY_COUNT
-    for squad in available:
-        start = _members(decision, squad)[0].position
+    if available:
+        strengths = [
+            sum(force_strength(_members(decision, squad)) for squad in army.squads)
+            for army in memory.field_armies
+        ]
+        incoming = [(squad, force_strength(_members(decision, squad))) for squad in available]
+        desired = (sum(strengths) + sum(strength for _, strength in incoming)) / FIELD_ARMY_COUNT
+        obstacles = decision.simulation._building_cells()
+        for squad, strength in incoming:
+            start = _members(decision, squad)[0].position
 
-        def assignment_score(
-            index: int, start: Point = start, objective: str | None = squad.target_id
-        ) -> tuple[float, int]:
-            army = memory.field_armies[index]
-            if not army.squads:
-                return 0.0, index
-            anchor = _members(decision, army.squads[0])[0].position
-            mission = army.squads[0].target_id
-            reachable = decision.simulation._routes.can_reach_any(
-                start, (anchor,), decision.simulation._building_cells()
-            )
-            return (
-                start.distance_to(anchor)
-                + ARMY_RADIUS * max(0.0, strengths[index] / max(1.0, desired) - 1)
-                + (0 if reachable else decision.simulation.game_map.width * 2)
-                + (
-                    decision.simulation.game_map.width * 2
-                    if mission is not None and objective is not None and mission != objective
-                    else 0
-                ),
-                index,
-            )
+            def assignment_score(
+                index: int, start: Point = start, objective: str | None = squad.target_id
+            ) -> tuple[float, int]:
+                army = memory.field_armies[index]
+                if not army.squads:
+                    return 0.0, index
+                anchor = _members(decision, army.squads[0])[0].position
+                mission = army.squads[0].target_id
+                reachable = decision.simulation._routes.can_reach_any(start, (anchor,), obstacles)
+                return (
+                    start.distance_to(anchor)
+                    + ARMY_RADIUS * max(0.0, strengths[index] / max(1.0, desired) - 1)
+                    + (0 if reachable else decision.simulation.game_map.width * 2)
+                    + (
+                        decision.simulation.game_map.width * 2
+                        if mission is not None and objective is not None and mission != objective
+                        else 0
+                    ),
+                    index,
+                )
 
-        index = min(range(FIELD_ARMY_COUNT), key=assignment_score)
-        memory.field_armies[index].squads.append(squad)
-        strengths[index] += force_strength(_members(decision, squad))
+            index = min(range(FIELD_ARMY_COUNT), key=assignment_score)
+            memory.field_armies[index].squads.append(squad)
+            strengths[index] += strength
     for army in memory.field_armies:
         if army.objective_id is None:
             objectives: dict[str, int] = {}

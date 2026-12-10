@@ -162,9 +162,15 @@ These are current execution details, subject to the [engineering change policy](
 
 Movement prepares a contiguous snapshot, solves all mobile bodies, then batch-classifies numeric
 feedback before submitting world changes in stable body order. The feedback pass computes cell
-crossings, route progress/arrival and recovery distances together. Quiet bodies omit Python
-writeback only after collision participation; old pressure, route/recovery intent, solver status
-or actual displacement always require submission. Pressure clearing and quiet timers remain live.
+crossings, route progress/arrival and recovery distances together, then packs the selected rows
+and their flags for writeback. Quiet bodies omit Python writeback only after collision participation.
+Route/recovery intent, solver status, current or clearing pressure and actual displacement retain
+their submissions, with pressure written only when its value changes. Occupancy changes only on
+cell crossings. The mobile ID set and immutable profile rows are reused while membership is stable.
+Dense collision batches prepare bounded neighbor rows from original positions in the shared numeric
+pool. Contact prediction and final certification reuse distances and normals in the original ID
+order. Small batches, overfull rows and queries wider than the cached range use the spatial buckets
+directly. The solver still applies contact corrections and certifies motion in one order.
 Obstacle snapshots are shared by identity in batched lookahead; only embedded endpoint exceptions
 need a distinct mask, avoiding whole-building-set comparisons per routed unit.
 

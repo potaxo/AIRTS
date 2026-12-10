@@ -1,12 +1,29 @@
 """Collision solver algorithms; numeric inputs contain no world mutation."""
 
-from math import ceil, cos, floor, hypot, sin, sqrt
+from functools import cache
+from math import ceil, floor, hypot
 
 import numpy as np
 
 from airts.navigation.collision._compile import compile_collision
 from airts.navigation.collision.geometry import _pair_normal, _root, _solve_step, _static_planes
-from airts.navigation.collision.neighbors import _BACKWARD, _FORWARD, _neighbors, _opposing_traffic
+from airts.navigation.collision.neighbor_cache import (
+    EMPTY_CONTACT_NEIGHBORS,
+    ContactNeighborRows,
+    cached_neighbor_count,
+    contact_cell,
+    contact_grid_parameters,
+    identity_direction,
+    inside_cached_query,
+    warm_contact_preparation,
+)
+from airts.navigation.collision.neighbors import (
+    _BACKWARD,
+    _FORWARD,
+    _neighbor_bounds,
+    _neighbors,
+    _opposing_traffic,
+)
 from airts.navigation.collision.release import _release_contacts
 from airts.navigation.collision.returning import (
     _probe_opening_return,
@@ -38,6 +55,7 @@ def advance_positions(
     recovery_tolerances: FloatArray | None = None,
     recovery_status: IntArray | None = None,
     contact_cohorts: IntArray | None = None,
+    neighbor_rows: ContactNeighborRows | None = None,
 ) -> tuple[FloatArray, BoolArray, int]:
     """Bounded contact prediction followed by continuous, serial certification.
 
@@ -51,12 +69,19 @@ def advance_positions(
     metrics = np.zeros(4, dtype=np.int64) if work is None else work
     if len(positions) == 0:
         return result, pressure, 0
-    height, width = obstacles.shape
-    maximum_step, maximum_radius = float(speeds.max()), float(radii.max())
-    bucket_size = maximum_step * 2 + maximum_radius * 2
-    columns, rows = ceil(width / bucket_size), ceil(height / bucket_size)
-    heads = np.full(columns * rows, -1, dtype=np.int64)
-    links = np.full(len(positions), -1, dtype=np.int64)
+    if neighbor_rows is None:
+        maximum_step, maximum_radius, bucket_size, columns, rows = contact_grid_parameters(
+            radii, speeds, obstacles
+        )
+        heads = np.full(columns * rows, -1, dtype=np.int64)
+        links = np.full(len(positions), -1, dtype=np.int64)
+        identity_directions = np.empty_like(positions)
+    else:
+        spatial = neighbor_rows.spatial
+        maximum_step, maximum_radius = spatial.maximum_step, spatial.maximum_radius
+        bucket_size, columns, rows = spatial.bucket_size, spatial.columns, spatial.rows
+        heads, links = spatial.heads, spatial.links
+        identity_directions = spatial.identity_directions
     has_anchor_requests = (
         recovering is not None
         and recovery_ticks is not None
@@ -67,18 +92,19 @@ def advance_positions(
     directions = np.zeros(len(positions), dtype=np.int64)
     goal_distances = np.empty(len(positions), dtype=np.float64)
     headings = np.zeros_like(positions)
-    identity_directions = np.zeros_like(positions)
     preferred = np.zeros_like(positions)
     driven = active.copy()
     all_directions = 0
     for key in range(len(positions)):
-        identity_directions[key, 0] = sqrt(key + 1.0) * cos(key * 2.399963229728653)
-        identity_directions[key, 1] = sqrt(key + 1.0) * sin(key * 2.399963229728653)
         x, y = positions[key]
-        bucket = min(rows - 1, max(0, floor(y / bucket_size))) * columns + min(
-            columns - 1, max(0, floor(x / bucket_size))
-        )
-        links[key], heads[bucket] = heads[bucket], key
+        if neighbor_rows is None:
+            identity_directions[key, 0], identity_directions[key, 1] = identity_direction(key)
+            bx, by = contact_cell(x, y, columns, rows, bucket_size)
+            bucket = by * columns + bx
+            links[key], heads[bucket] = heads[bucket], key
+        else:
+            bx, by = neighbor_rows.spatial.body_cells[key]
+            bucket = by * columns + bx
         if stationary[key] and (targets[key, 0] != x or targets[key, 1] != y):
             needs_goal_index = True
         gx, gy = goals[key, 0] - x, goals[key, 1] - y
@@ -296,21 +322,43 @@ def advance_positions(
             search_radius = radii[key] + maximum_radius
             if stationary[key] and has_motion:
                 search_radius += speeds[key] + maximum_step
-            neighbors = _neighbors(
-                x,
-                y,
-                search_radius,
-                positions,
-                heads,
-                links,
-                columns,
-                rows,
-                bucket_size,
-                scratch,
+            neighbors = -1
+            filtered = False
+            if neighbor_rows is not None:
+                neighbors = cached_neighbor_count(neighbor_rows, key, search_radius)
+                filtered = neighbors >= 0 and search_radius < neighbor_rows.ranges[key]
+            cached = neighbors >= 0
+            if not cached:
+                neighbors = _neighbors(
+                    x,
+                    y,
+                    search_radius,
+                    positions,
+                    heads,
+                    links,
+                    columns,
+                    rows,
+                    bucket_size,
+                    scratch,
+                )
+            bounds = (
+                _neighbor_bounds(x, y, search_radius, columns, rows, bucket_size)
+                if filtered
+                else (0, 0, 0, 0)
             )
-            metrics[0] += neighbors - 1
+            squared_radius = search_radius * search_radius
+            metrics[0] += -1 if filtered else neighbors - 1
             for index in range(neighbors):
-                other = scratch[index]
+                if neighbor_rows is not None and cached:
+                    other = neighbor_rows.ids[key, index]
+                    if filtered:
+                        if not inside_cached_query(
+                            neighbor_rows, key, index, other, squared_radius, bounds
+                        ):
+                            continue
+                        metrics[0] += 1
+                else:
+                    other = scratch[index]
                 if other == key or (stationary[key] == stationary[other] and other <= key):
                     continue
                 if active[key] and stationary[other]:
@@ -319,7 +367,12 @@ def advance_positions(
                     continue  # The first sweep already discovered resting overlaps.
                 checks += 1
                 metrics[2] += 1
-                nx, ny, length = _pair_normal(key, other, positions, identity_directions)
+                if neighbor_rows is not None and cached:
+                    nx = neighbor_rows.geometry[key, index, 1]
+                    ny = neighbor_rows.geometry[key, index, 2]
+                    length = neighbor_rows.geometry[key, index, 3]
+                else:
+                    nx, ny, length = _pair_normal(key, other, positions, identity_directions)
                 clearance = radii[key] + radii[other] - length
                 if _iteration == 0 and clearance > 1e-8:
                     first, second = _root(parents, key), _root(parents, other)
@@ -599,25 +652,44 @@ def advance_positions(
             # component farther than necessary. Active travel retains intent.
             vx, vy = (vx + sx, vy + sy) if active[key] else (sx, sy)
             preferred_length = hypot(vx, vy)
-        neighbors = _neighbors(
-            x,
-            y,
-            radii[key] + maximum_radius + limit + maximum_step,
-            positions,
-            heads,
-            links,
-            columns,
-            rows,
-            bucket_size,
-            scratch,
+        search_radius = radii[key] + maximum_radius + limit + maximum_step
+        neighbors = -1
+        filtered = False
+        if neighbor_rows is not None:
+            neighbors = cached_neighbor_count(neighbor_rows, key, search_radius)
+            filtered = neighbors >= 0 and search_radius < neighbor_rows.ranges[key]
+        cached = neighbors >= 0
+        if not cached:
+            neighbors = _neighbors(
+                x, y, search_radius, positions, heads, links, columns, rows, bucket_size, scratch
+            )
+        bounds = (
+            _neighbor_bounds(x, y, search_radius, columns, rows, bucket_size)
+            if filtered
+            else (0, 0, 0, 0)
         )
-        metrics[0] += neighbors - 1
+        squared_radius = search_radius * search_radius
+        metrics[0] += -1 if filtered else neighbors - 1
         for index in range(neighbors):
-            other = scratch[index]
+            if neighbor_rows is not None and cached:
+                other = neighbor_rows.ids[key, index]
+                if filtered:
+                    if not inside_cached_query(
+                        neighbor_rows, key, index, other, squared_radius, bounds
+                    ):
+                        continue
+                    metrics[0] += 1
+            else:
+                other = scratch[index]
             if other == key:
                 continue
             checks += 1
-            nx, ny, length = _pair_normal(key, other, positions, identity_directions)
+            if neighbor_rows is not None and cached:
+                nx = neighbor_rows.geometry[key, index, 1]
+                ny = neighbor_rows.geometry[key, index, 2]
+                length = neighbor_rows.geometry[key, index, 3]
+            else:
+                nx, ny, length = _pair_normal(key, other, positions, identity_directions)
             clearance = min(0.0, radii[key] + radii[other] - length)
             clearance += nx * (result[other, 0] - positions[other, 0]) + ny * (
                 result[other, 1] - positions[other, 1]
@@ -649,28 +721,35 @@ def advance_positions(
     return result, pressure, checks
 
 
+@cache
 def warm_collision_kernel() -> None:
     """Compile before a simulation becomes interactive, including empty worlds."""
     empty = np.empty((0, 2), dtype=np.float64)
-    advance_positions(
-        empty,
-        empty,
-        empty,
-        np.empty(0),
-        np.empty(0),
-        np.empty(0),
-        np.empty(0, dtype=np.int64),
-        np.empty(0, dtype=np.bool_),
-        np.empty(0, dtype=np.bool_),
-        np.zeros((1, 1), dtype=np.bool_),
-        0,
-        np.zeros(4, dtype=np.int64),
-        np.empty(0, dtype=np.bool_),
-        recovering=np.empty(0, dtype=np.bool_),
-        recovery_ticks=np.empty(0, dtype=np.int64),
-        recovery_released=np.empty(0, dtype=np.bool_),
-        recovery_targets=empty,
-        recovery_tolerances=np.empty(0),
-        recovery_status=np.empty(0, dtype=np.int64),
-        contact_cohorts=np.empty(0, dtype=np.int64),
-    )
+    warm_contact_preparation()
+    empty_floats = np.empty(0)
+    empty_flags = np.empty(0, dtype=np.bool_)
+    empty_integers = np.empty(0, dtype=np.int64)
+    for neighbor_rows in (None, EMPTY_CONTACT_NEIGHBORS):
+        advance_positions(
+            empty,
+            empty,
+            empty,
+            empty_floats,
+            empty_floats,
+            empty_floats,
+            empty_integers,
+            empty_flags,
+            empty_flags,
+            np.zeros((1, 1), dtype=np.bool_),
+            0,
+            np.zeros(4, dtype=np.int64),
+            empty_flags,
+            recovering=empty_flags,
+            recovery_ticks=empty_integers,
+            recovery_released=empty_flags,
+            recovery_targets=empty,
+            recovery_tolerances=empty_floats,
+            recovery_status=empty_integers,
+            contact_cohorts=empty_integers,
+            neighbor_rows=neighbor_rows,
+        )

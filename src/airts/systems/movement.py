@@ -18,6 +18,7 @@ from airts.contracts.automations import (
 from airts.contracts.events import EventType
 from airts.contracts.spatial import HalfPlane, Point, PolylineTarget
 from airts.navigation.collision.geometry import collision_radius
+from airts.navigation.collision.neighbor_cache import ContactNeighborWorkspace
 from airts.navigation.collision.solver import advance_positions
 from airts.navigation.pathfinding import (
     LOOKAHEAD_WAYPOINT_LIMIT,
@@ -51,6 +52,10 @@ _OUTSIDE_RECOVERY = 4
 _PROGRESSED = 8
 _AT_WAYPOINT = 16
 _HAS_RECOVERY = 32
+_PRESSED = 64
+_PRESSURE_CHANGED = 128
+_RECOVERY_FINISHED = 256
+_RECOVERY_BLOCKED = 512
 
 
 def move_origins(
@@ -82,7 +87,9 @@ class MovementWorkspace:
         self.integers: dict[str, IntArray] = {}
         self.members = {key: entity.kind for key, entity in entities.items()}
         self.keys = sorted(key for key, entity in entities.items() if entity.is_movable)
+        self.movable = frozenset(self.keys)
         self.waypoint_windows: dict[str, tuple[list[Point], bytes]] = {}
+        self.contact_neighbors = ContactNeighborWorkspace()
         kinds = [kind for kind in EntityKind if kind.profile.movable]
         self.profile_indices = {kind: i for i, kind in enumerate(kinds)}
         self.profiles = np.asarray(
@@ -257,21 +264,30 @@ def _movement_feedback(
 
     All bodies have already participated in the collision solve. Quiet bodies can
     omit Python writeback, while previous pressure, route/recovery intent and solver
-    status always retain a submission even when the body did not move.
+    status always retain a submission even when the body did not move. Masks
+    and body indices share the compact writeback order.
     """
     count = 0
     for index in range(len(records)):
-        feedback[index] = 0
         x, y = records[index, 0], records[index, 1]
         nx, ny = updated[index, 0], updated[index, 1]
         changed = x != nx or y != ny
         routed = bool(records[index, 6])
         recovery = bool(records[index, 9]) and bool(records[index, 20])
-        if not (
-            changed or routed or recovery or pressure[index] or statuses[index] or records[index, 8]
-        ):
+        pressed = pressure[index]
+        pressure_changed = records[index, 8] != pressed
+        status = statuses[index]
+        if not (changed or routed or recovery or pressed or pressure_changed or status):
             continue
         mask = _HAS_RECOVERY if recovery else 0
+        if pressed:
+            mask |= _PRESSED
+        if pressure_changed:
+            mask |= _PRESSURE_CHANGED
+        if status == 1:
+            mask |= _RECOVERY_FINISHED
+        elif status == 2:
+            mask |= _RECOVERY_BLOCKED
         if changed:
             if not (0 <= nx < width and 0 <= ny < height):
                 raise ValueError("movement result outside map")
@@ -292,7 +308,7 @@ def _movement_feedback(
             and hypot(records[index, 14] - nx, records[index, 15] - ny) > records[index, 19]
         ):
             mask |= _OUTSIDE_RECOVERY
-        feedback[index] = mask
+        feedback[count] = mask
         indices[count] = index
         count += 1
     return count
@@ -509,16 +525,19 @@ def _track_progress(entity: Entity, target: Point, minimum: float) -> float:
 def move_entities(simulation: Simulation) -> None:
     workspace = simulation._movement_workspace
     members: dict[str, EntityKind] = workspace.members
-    if len(members) != len(simulation.entities) or any(
+    membership_changed = len(members) != len(simulation.entities) or any(
         members.get(key) is not entity.kind for key, entity in simulation.entities.items()
-    ):
-        workspace.members = {key: entity.kind for key, entity in simulation.entities.items()}
+    )
+    if membership_changed:
+        members = {key: entity.kind for key, entity in simulation.entities.items()}
+        workspace.members = members
         if workspace.waypoint_windows:
-            for removed in workspace.waypoint_windows.keys() - workspace.members.keys():
+            for removed in workspace.waypoint_windows.keys() - members.keys():
                 del workspace.waypoint_windows[removed]
-        workspace.keys = sorted(
-            key for key, entity in simulation.entities.items() if entity.is_movable
-        )
+        keys = sorted(key for key, kind in members.items() if kind in workspace.profile_indices)
+        if keys != workspace.keys:
+            workspace.keys = keys
+            workspace.movable = frozenset(keys)
     keys = workspace.keys
     if not keys:
         return
@@ -620,7 +639,8 @@ def move_entities(simulation: Simulation) -> None:
                 del entity.path[:index]
     count = len(keys)
     workspace.ensure(count)
-    workspace.refresh_profiles(entities, simulation.TICK_SECONDS)
+    if membership_changed or not workspace.profile_keys:
+        workspace.refresh_profiles(entities, simulation.TICK_SECONDS)
     data = workspace.records[:count]
     pack_motion, pack_return = _MOTION_ROW.pack_into, _RETURN_ROW.pack_into
     stride = data.strides[0]
@@ -795,6 +815,8 @@ def move_entities(simulation: Simulation) -> None:
     work.fill(0)
     recovery_status = integers["status"]
     recovery_status.fill(0)
+    obstacle_mask = simulation._routes.obstacle_mask(obstacles)
+    neighbor_rows = workspace.contact_neighbors.prepare(positions, radii, speeds, obstacle_mask)
     updated, pressure, checks = advance_positions(
         positions,
         target_data,
@@ -805,7 +827,7 @@ def move_entities(simulation: Simulation) -> None:
         order,
         moving,
         stationary,
-        simulation._routes.obstacle_mask(obstacles),
+        obstacle_mask,
         axis,
         work,
         booleans["stalled"],
@@ -816,13 +838,14 @@ def move_entities(simulation: Simulation) -> None:
         recovery_tolerances=floats["tolerances"],
         recovery_status=recovery_status,
         contact_cohorts=contact_cohorts,
+        neighbor_rows=neighbor_rows,
     )
     simulation._collision_pair_check_count += checks
     simulation._contact_candidate_count += int(work[0])
     simulation._contact_component_count += int(work[1])
     simulation._contact_coordination_work += int(work[2])
     simulation._contact_blocked_component_count += int(work[3])
-    movable = frozenset(keys)
+    movable = workspace.movable
     feedback = integers["feedback"]
     feedback_indices = integers["feedback_indices"]
     submissions = _movement_feedback(
@@ -837,18 +860,18 @@ def move_entities(simulation: Simulation) -> None:
         simulation.MIN_PROGRESS_DISTANCE,
     )
     rows = feedback_indices[:submissions]
-    for index, mask, x, y, pressed, status in zip(
+    for index, mask, x, y in zip(
         rows.tolist(),
-        feedback[rows].tolist(),
+        feedback[:submissions].tolist(),
         updated[rows, 0].tolist(),
         updated[rows, 1].tolist(),
-        pressure[rows].tolist(),
-        recovery_status[rows].tolist(),
         strict=True,
     ):
         entity = entities[index]
         key = entity.entity_id
-        entity.collision_pressure = int(pressed)
+        pressed = mask & _PRESSED
+        if mask & _PRESSURE_CHANGED:
+            entity.collision_pressure = int(bool(pressed))
         if mask & _CHANGED:
             candidate = Point(x, y)
             if mask & _CELL_CHANGED:
@@ -856,26 +879,27 @@ def move_entities(simulation: Simulation) -> None:
             entity.position = candidate
         if pressed:
             entity.contact_wait_ticks = CONTACT_WAIT_TICKS
-        if status == 1:
+        if mask & _RECOVERY_FINISHED:
             entity.clear_recovery_request()
             if entity.hold_anchor is not None:
                 reset_movement_liveness(entity)
-        elif status == 2:
+        elif mask & _RECOVERY_BLOCKED:
             entity.recovery_released = False
         if mask & _HAS_RECOVERY:
             if mask & _OUTSIDE_RECOVERY:
                 if entity.recovery_request_tick is None:
                     entity.recovery_request_tick = simulation.tick
-            elif entity.recovery_request_tick is not None and status != 2:
+            elif entity.recovery_request_tick is not None and not mask & _RECOVERY_BLOCKED:
                 entity.recovery_released = True
                 if entity.hold_anchor is not None:
                     reset_movement_liveness(entity)
         if not entity.path:
             continue
-        target = entity.path[0]
-        if pressed and entity.no_progress_ticks >= yield_ticks:
+        stalled = entity.no_progress_ticks >= yield_ticks
+        if pressed and stalled:
             simulation._movement_blocked.add(key)
             if entity.no_progress_ticks == simulation.NO_PROGRESS_YIELD_TICKS:
+                target = entity.path[0]
                 simulation.events.record(
                     simulation.tick,
                     EventType.MOVEMENT_BLOCKED,
@@ -893,7 +917,13 @@ def move_entities(simulation: Simulation) -> None:
             if entity.progress_target != (entity.path[0] if entity.path else None):
                 entity.progress_target = entity.progress_distance = None
                 entity.no_progress_ticks = 0
-        if entity.no_progress_ticks >= yield_ticks:
+                stalled = False
+        if (
+            stalled
+            and entity.path
+            and entity.route_ticks % yield_ticks == 0
+            and entity.state is not UnitState.PATROLLING
+        ):
             _recover_path(simulation, entity, obstacles)
         if not entity.path:
             _finish_path(simulation, entity)
@@ -919,13 +949,6 @@ def _finish_path(simulation: Simulation, entity: Entity) -> None:
 
 
 def _recover_path(simulation: Simulation, entity: Entity, obstacles: frozenset[Cell]) -> None:
-    if (
-        not entity.path
-        or entity.state is UnitState.PATROLLING
-        or entity.no_progress_ticks < simulation.NO_PROGRESS_YIELD_TICKS
-        or entity.route_ticks % simulation.NO_PROGRESS_YIELD_TICKS
-    ):
-        return
     if entity.formation_leg is None and simulation._routes.disc_segment(
         entity.position, entity.path[0], obstacles, collision_radius(entity.kind)
     ):

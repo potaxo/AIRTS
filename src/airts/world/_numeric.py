@@ -29,7 +29,25 @@ def point_coordinates(points: Sequence[Point], out: FloatArray | None = None) ->
 
 # Three sleeping workers plus the calling thread. The executor starts lazily;
 # unlike a second native parallel runtime it does not spin between query batches.
-_query_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="airts-query")
+DENSE_QUERY_MIN_ROWS = 1_024
+NUMERIC_QUERY_CHUNKS = 4
+_query_workers = ThreadPoolExecutor(
+    max_workers=NUMERIC_QUERY_CHUNKS - 1, thread_name_prefix="airts-query"
+)
+
+
+def run_numeric_chunks[T](count: int, run: Callable[[int, int, int], T]) -> tuple[T, ...]:
+    """Run disjoint contiguous rows as (chunk, start, stop) and join all readers."""
+    edges = [count * part // NUMERIC_QUERY_CHUNKS for part in range(NUMERIC_QUERY_CHUNKS + 1)]
+    futures = []
+    last = NUMERIC_QUERY_CHUNKS - 1
+    try:
+        for part in range(last):
+            futures.append(_query_workers.submit(run, part, edges[part], edges[part + 1]))
+        tail = run(last, edges[last], edges[last + 1])
+        return (*(future.result() for future in futures), tail)
+    finally:
+        wait(futures)
 
 
 def compile_numeric[F: Callable[..., Any]](
@@ -58,17 +76,12 @@ def compile_parallel_numeric[F: Callable[..., Any]](function: F) -> F:
 
     @wraps(function)
     def bounded(queries: FloatArray, *args: Any, **kwargs: Any) -> Any:
-        if len(queries) < 1_024:
+        if len(queries) < DENSE_QUERY_MIN_ROWS:
             return dispatcher(queries, *args, **kwargs)
-        edges = [len(queries) * part // 4 for part in range(5)]
-        futures = [
-            _query_workers.submit(dispatcher, queries[edges[i] : edges[i + 1]], *args, **kwargs)
-            for i in range(3)
-        ]
-        try:
-            tail = dispatcher(queries[edges[3] :], *args, **kwargs)
-            return np.concatenate([*(future.result() for future in futures), tail])
-        finally:
-            wait(futures)
+
+        def run(_: int, start: int, stop: int) -> Any:
+            return dispatcher(queries[start:stop], *args, **kwargs)
+
+        return np.concatenate(run_numeric_chunks(len(queries), run))
 
     return cast(F, bounded)

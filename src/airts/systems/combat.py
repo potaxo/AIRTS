@@ -95,10 +95,9 @@ def drive_combat(
     blocked_routes: set[str] = set()
     interaction_cache: dict[str, frozenset[tuple[int, int]]] = {}
     fired: dict[str, str] = {}
+    owners = sorted(positions_by_owner)
     for owner_id, owned in positions_by_owner.items():
-        hostile_owners = tuple(
-            other for other in sorted(positions_by_owner) if simulation.are_hostile(other, owner_id)
-        )
+        hostile_owners = tuple(other for other in owners if simulation.are_hostile(other, owner_id))
         armed = []
         query_list: list[tuple[float, float, float]] = []
         for key, point in owned.items():
@@ -106,19 +105,23 @@ def drive_combat(
             profile = entity.kind.profile
             if profile.attack_damage <= 0 or not entity.is_complete:
                 continue
-            if entity.attack_cooldown > 0:
-                entity.attack_cooldown -= 1
-            target = simulation.entities.get(entity.attack_target_id or "")
+            cooldown = entity.attack_cooldown
+            if cooldown > 0:
+                cooldown -= 1
+                entity.attack_cooldown = cooldown
+            target_id = entity.attack_target_id
+            pursuing = entity.pursue_target
+            target = simulation.entities.get(target_id) if target_id else None
             target_position = None if target is None else positions[target.entity_id]
             if target is not None and entity.attack_gather_point is not None:
                 entity.attack_gather_point = target_position
             if target is None:
-                if entity.attack_target_id is not None:
+                if target_id is not None:
                     entity.attack_target_id = None
-                if entity.pursue_target:
-                    entity.pursue_target = False
+                if pursuing:
+                    entity.pursue_target = pursuing = False
             elif target.owner_id not in hostile_owners:
-                entity.pursue_target = False
+                entity.pursue_target = pursuing = False
                 entity.attack_target_id = None
                 target = None
             attack_range = profile.attack_range
@@ -127,17 +130,17 @@ def drive_combat(
             if target is not None and target_position is not None:
                 dx, dy = point.x - target_position.x, point.y - target_position.y
                 in_range = dx * dx + dy * dy <= range_squared
-            if target is not None and not entity.pursue_target and not in_range:
+            if target is not None and not pursuing and not in_range:
                 entity.attack_target_id = None
                 target = None
-            if entity.pursue_target and entity.formation_leg is None and in_range:
+            if pursuing and entity.formation_leg is None and in_range:
                 if entity.path or entity.move_target is not None:
                     entity.path.clear()
                     entity.move_target = None
                     movement.reset_movement_liveness(entity)
                 entity.state = UnitState.ATTACKING
             if (
-                not entity.pursue_target
+                not pursuing
                 and not entity.path
                 and entity.order_queue
                 and entity.order_queue[0].kind is OrderKind.ATTACK
@@ -147,11 +150,11 @@ def drive_combat(
                 # Target validity, pursuit and locomotion were already updated.
                 # A cooling weapon with a valid lock needs no firing candidate
                 # allocation/sort; acquisition of a new lock still runs below.
-                if not entity.attack_cooldown:
+                if not cooldown:
                     firing_targets[key] = target
                 continue
             if (
-                entity.pursue_target
+                pursuing
                 and entity.formation_leg is None
                 and target is not None
                 and (
@@ -169,7 +172,7 @@ def drive_combat(
                 route_groups.setdefault((target.entity_id, attack_range), []).append(key)
             # A cooling pursuer retains its ordered target. A nearby alternative
             # can only be used for a shot once its weapon is ready.
-            if entity.pursue_target and entity.attack_cooldown:
+            if pursuing and cooldown:
                 continue
             armed.append(key)
             query_list.append((point.x, point.y, attack_range))

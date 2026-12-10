@@ -5,8 +5,55 @@ from math import ceil, floor, sqrt
 import numpy as np
 import pytest
 
+from airts.navigation.collision.neighbor_cache import (
+    ContactNeighborRows,
+    ContactNeighborWorkspace,
+)
 from airts.navigation.collision.returning import _project_anchor_gradient, _return_anchors
 from airts.navigation.collision.solver import advance_positions
+from airts.world._numeric import DENSE_QUERY_MIN_ROWS, BoolArray, FloatArray, IntArray
+
+
+def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None:
+    count = DENSE_QUERY_MIN_ROWS
+    ids = np.arange(count, dtype=np.int64)
+    positions = np.column_stack((10.0 + ids % 32 * 1.5, 10.0 + ids // 32 * 1.5))
+    positions[:36] = (5.0, 5.0)
+    targets = positions.copy()
+    active = ids % 3 == 0
+    targets[active, 0] += 4.0
+    radii = np.where(ids % 2 == 0, 0.30, 0.45)
+    speeds = np.where(ids % 2 == 0, 0.45, 0.28)
+    obstacles = np.zeros((64, 64), dtype=np.bool_)
+    obstacles[4, 6] = True
+    cache = ContactNeighborWorkspace()
+    assert cache.prepare(positions[:6], radii[:6], speeds[:6], obstacles) is None
+    cached = cache.prepare(positions, radii, speeds, obstacles)
+    assert cached is not None
+    assert np.all(cached.counts[:36] == -1)
+    assert np.all(cached.counts[36:] > 0)
+
+    def advance(rows: ContactNeighborRows | None) -> tuple[FloatArray, BoolArray, int, IntArray]:
+        work = np.zeros(4, dtype=np.int64)
+        result, pressure, checks = advance_positions(
+            positions,
+            targets,
+            targets,
+            radii,
+            speeds,
+            np.ones(count),
+            ids,
+            active,
+            ~active,
+            obstacles,
+            0,
+            work=work,
+            neighbor_rows=rows,
+        )
+        return result, pressure, checks, work
+
+    for expected, actual in zip(advance(None), advance(cached), strict=True):
+        np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict-with-outsider"])

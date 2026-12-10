@@ -14,7 +14,7 @@ to change, not line count; avoid facade forwarders, generic managers and transit
 | `world/` | Maps, occupancy, runtime entities, visibility, numeric kernels and opponent memory |
 | `world/units/` | Immutable profiles, stable tags and explicit production relationships |
 | `navigation/` | Routing fields/budgets, spatial queries and local collision geometry |
-| `navigation/collision/` | Shared disc certificates (`geometry`), bounded queries (`neighbors`), joint release (`release`), anchor recovery (`returning`), tick solver (`solver`) and dependency-aware compilation (`_compile`) |
+| `navigation/collision/` | Shared disc certificates (`geometry`), bounded queries (`neighbors`), per-tick query scratch (`neighbor_cache`), joint release (`release`), anchor recovery (`returning`), tick solver (`solver`) and dependency-aware compilation (`_compile`) |
 | `systems/` | Command application and focused runtime services; each mutation has one owning module |
 | `adapters/` | Versioned persistence and replay diagnostics |
 | `presentation/` | Window/input, lobby, UI, software/GPU rendering and frame metrics |
