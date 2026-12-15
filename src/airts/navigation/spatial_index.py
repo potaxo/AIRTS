@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import chain
 from math import floor
 
 import numpy as np
@@ -321,16 +320,12 @@ def _squared_distance(first: Point, second: Point) -> float:
 class GroupedSpatialIndex:
     """Pack a position-stable population once; filter whole groups inside a batch."""
 
-    def __init__(self, groups: dict[str, dict[str, Point]], bucket_size: float = 2.5) -> None:
+    def __init__(self, bucket_size: float = 2.5) -> None:
         if bucket_size <= 0:
             raise ValueError("bucket_size must be positive")
         self.bucket_size = bucket_size
         self.groups: tuple[str, ...] = ()
-        self.keys: tuple[str, ...] = ()
-        self._membership: tuple[tuple[str, tuple[str, ...]], ...] | None = None
-        self._order: list[int] = []
-        self._labels = np.empty(0, dtype=np.int64)
-        self._capacity = 0
+        self.keys: list[str] = []
         self._position_storage = np.empty((0, 2), dtype=np.float64)
         self._link_storage = np.empty(0, dtype=np.int64)
         self.positions = self._position_storage
@@ -338,33 +333,31 @@ class GroupedSpatialIndex:
         self.heads: IntArray | None = None
         self.links = self._link_storage
         self.origin = (0, 0)
-        self.refresh(groups)
 
-    def refresh(self, groups: dict[str, dict[str, Point]]) -> None:
-        """Refresh between query batches; membership and bounded buffers persist."""
-        membership = tuple((group, tuple(points)) for group, points in sorted(groups.items()))
-        if membership != self._membership:
-            self.groups = tuple(group for group, _ in membership)
-            keys = list(chain.from_iterable(keys for _, keys in membership))
-            self._order = sorted(range(len(keys)), key=keys.__getitem__)
-            self.keys = tuple(map(keys.__getitem__, self._order))
-            labels = np.repeat(
-                np.arange(len(membership), dtype=np.int64),
-                [len(members) for _, members in membership],
-            )
-            self._labels = labels[self._order]
-            self._membership = membership
-        count = len(self.keys)
-        if count > self._capacity:
-            self._capacity = max(128, count, self._capacity * 2)
-            self._position_storage = np.empty((self._capacity, 2), dtype=np.float64)
-            self._link_storage = np.empty(self._capacity, dtype=np.int64)
+    def refresh(
+        self, keys: list[str], groups: tuple[str, ...], rows: FloatArray, labels: IntArray
+    ) -> None:
+        """Consume centers already in ascending ID order, with one group number per row."""
+        count = len(keys)
+        if (
+            rows.ndim != 2
+            or rows.shape[0] != count
+            or rows.shape[1] < 2
+            or labels.shape != (count,)
+        ):
+            raise ValueError("expected one center and group per key")
+        if count and (labels.min() < 0 or labels.max() >= len(groups)):
+            raise ValueError("invalid group index")
+        self.keys, self.groups = keys, groups
+        if count > len(self._link_storage):
+            capacity = max(128, count, len(self._link_storage) * 2)
+            self._position_storage = np.empty((capacity, 2), dtype=np.float64)
+            self._link_storage = np.empty(capacity, dtype=np.int64)
         self.positions, self.links = self._position_storage[:count], self._link_storage[:count]
         if not count:
             self.heads, self.sparse = None, {}
             return
-        points = list(chain.from_iterable(groups[group].values() for group in self.groups))
-        point_coordinates(list(map(points.__getitem__, self._order)), self.positions)
+        self.positions[:] = rows[:, :2]
         x, y = self.positions.T
         ox, oy = floor(x.min() / self.bucket_size), floor(y.min() / self.bucket_size)
         right, bottom = floor(x.max() / self.bucket_size), floor(y.max() / self.bucket_size)
@@ -373,7 +366,14 @@ class GroupedSpatialIndex:
         if len(groups) * width * height > limit:
             self.heads = None
             self.sparse = {
-                group: SpatialIndex(points, self.bucket_size) for group, points in groups.items()
+                group: SpatialIndex(
+                    {
+                        keys[i]: Point(*self.positions[i])
+                        for i in np.flatnonzero(labels == label).tolist()
+                    },
+                    self.bucket_size,
+                )
+                for label, group in enumerate(groups)
             }
             return
         # Bucket-aligned margins keep small movements from reallocating the grid.
@@ -389,7 +389,7 @@ class GroupedSpatialIndex:
         self.origin = ox, oy
         _fill_grouped_index(
             self.positions,
-            self._labels,
+            labels,
             self.bucket_size,
             ox,
             oy,

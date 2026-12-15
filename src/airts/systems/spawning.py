@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from airts.simulation import Simulation
 
 
+_MAX_MOBILE_RADIUS = max(collision_radius(kind) for kind in EntityKind if kind.profile.movable)
+
+
 def spawn_cell_available(simulation: Simulation, cell: Cell, kind: EntityKind) -> bool:
     """Certify a cell-centered spawn against authoritative nearby mobile discs."""
 
@@ -39,8 +42,7 @@ def spawn_cell_blockers(
 def _mobile_blockers(simulation: Simulation, cell: Cell, kind: EntityKind) -> Iterator[Entity]:
     point = Point(cell[0] + 0.5, cell[1] + 0.5)
     radius = collision_radius(kind)
-    maximum_radius = max(collision_radius(item) for item in EntityKind if item.profile.movable)
-    reach = radius + maximum_radius
+    reach = radius + _MAX_MOBILE_RADIUS
     nearby_ids = simulation.occupancy.occupants_in(
         floor(point.x - reach),
         floor(point.y - reach),

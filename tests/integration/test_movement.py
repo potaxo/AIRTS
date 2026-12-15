@@ -59,6 +59,36 @@ def test_quiet_body_writeback_clears_previous_pressure_and_keeps_wait_countdown(
     assert simulation.entities["quiet"].position == Point(2.5, 2.5)
 
 
+def test_recovery_at_final_goal_completes_a_stale_detour() -> None:
+    # A displaced traveler can reach the end of a long route while a newly
+    # blocked detour remains beyond the controller's shortcut window.
+    radius = collision_radius(EntityKind.SCOUT)
+    simulation = Simulation(
+        load_map_data(
+            {
+                "id": "recovery_at_goal",
+                "name": "Recovery at goal",
+                "width": 12,
+                "height": 12,
+                "terrain": {"default": "grass", "rectangles": [[3, 2, 1, 5, "rock"]]},
+                "entities": [{"id": "unit", "kind": "scout", "position": [3 - radius, 4.5]}],
+            }
+        )
+    )
+    unit = simulation.entities["unit"]
+    unit.state = UnitState.MOVING
+    unit.move_target = unit.position
+    unit.path = [Point(4.5, 4.5)] * 18 + [unit.position]
+    unit.progress_target = unit.path[0]
+    unit.progress_distance = unit.position.distance_to(unit.progress_target)
+    unit.route_ticks = unit.no_progress_ticks = simulation.NO_PROGRESS_YIELD_TICKS - 1
+    simulation.advance()
+    assert simulation.movement_replan_count == 1
+    assert not unit.path and unit.move_target is None
+    assert unit.state is UnitState.IDLE
+    assert unit.route_ticks == unit.no_progress_ticks == 0
+
+
 def test_contact_wait_is_not_arrival_at_a_defenders_occupied_station() -> None:
     simulation = Simulation(
         load_map_data(

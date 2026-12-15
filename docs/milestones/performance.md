@@ -27,8 +27,10 @@ to pass a run. Offscreen/app FPS does not establish physical monitor scan-out.
 
 Simulation advances at 10 Hz with one authoritative writer. Numeric kernels release the GIL;
 independent dense query batches of at least 1,024 rows use at most four native calls (three sleeping
-pool workers plus the caller). Small batches and sparse queries retain serial execution. Each
-reader owns its output rows and joins before state submission, including exceptional exits.
+pool workers plus the caller). Small query batches and sparse queries run serially.
+The same pool handles at least four independent cold recovery searches on maps with at least
+4,096 cells. Workers own their search frontiers or output rows. All readers join before state
+submission, including exceptional exits.
 Optimizations follow [engineering policy](../architecture/engineering.md#change-policy)
 and preserve gameplay safety and these gates. Large-scene construction drains old garbage before
 live frames, including completed file restoration. Automatic GC remains enabled. The interactive

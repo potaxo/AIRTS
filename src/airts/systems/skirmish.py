@@ -28,15 +28,13 @@ def owner_status(
     return status
 
 
-def evaluate_result(simulation: Simulation, *, command_centers_produce: bool = True) -> int | None:
+def evaluate_result(simulation: Simulation) -> int | None:
     """None means ongoing; zero is a draw; positive values identify the winning team."""
 
-    surviving = {
-        slot.team
-        for slot in simulation.game_map.match_slots
-        if owner_status(simulation, slot.owner_id, command_centers_produce=command_centers_produce)
-        != "out"
-    }
+    # Elimination only needs presence here. An established army without a
+    # producer still keeps its team alive, regardless of economic status.
+    present = {entity.owner_id for entity in simulation.entities.values()}
+    surviving = {slot.team for slot in simulation.game_map.match_slots if slot.owner_id in present}
     if len(surviving) <= 1:
         return next(iter(surviving)) if surviving else 0
     if not any(

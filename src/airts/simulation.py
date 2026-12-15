@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from gc import collect as collect_garbage
-from math import ceil, floor, sqrt
+from math import hypot, sqrt
 
 from airts.contracts.automations import (
     Automation,
@@ -18,6 +18,7 @@ from airts.contracts.automations import (
     assign_formation_slots,
     target_center,
     target_contains,
+    warm_formation_matching,
 )
 from airts.contracts.automations import (
     production_parameters as _production_parameters,
@@ -96,7 +97,7 @@ from airts.systems import skirmish as skirmish_system
 from airts.systems import upgrades as upgrade_system
 from airts.systems.assignment_state import state_for_assignment
 from airts.systems.repair_positions import service_route
-from airts.world._numeric import BoolArray
+from airts.world._numeric import BoolArray, FloatArray
 from airts.world.entities import (
     Entity,
     OrderKind,
@@ -109,7 +110,7 @@ from airts.world.map import Cell, GameMap, OccupancyGrid, Terrain
 from airts.world.opponents import OpponentState
 from airts.world.units.catalog import EntityKind
 from airts.world.units.schema import EntityCategory
-from airts.world.visibility import PACKED_VISIBILITY_MIN_SOURCES, VisibilitySystem
+from airts.world.visibility import VisibilitySystem
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +249,7 @@ class Simulation:
             tuple[SpatialTarget, float, bool], _GatheringSlots
         ] = OrderedDict()
         self._gathering_reachable_cache: OrderedDict[SpatialTarget, BoolArray] = OrderedDict()
+        warm_formation_matching()
         warm_collision_kernel()
         warm_spatial_index()
         combat_geometry.warm_firing_geometry()
@@ -507,14 +509,15 @@ class Simulation:
             self._drive_automations()
             repair_system.drive_builders(self)
             reclamation_system.drive_reclamation(self)
-            movement_system.move_entities(self)
+            # Movement and target ties use the same global ID order. Projectile
+            # resolution can remove entries but cannot add or reorder survivors.
+            ordered = sorted(self.entities.values(), key=lambda e: e.entity_id)
+            movement_system.move_entities(self, ordered)
             combat_system.drive_projectiles(self)
             repair_system.drive_hubs(self)
-            self._update_visibility(
-                combat_system.drive_combat(
-                    self, share_positions=len(self.entities) >= PACKED_VISIBILITY_MIN_SOURCES
-                )
-            )
+            if len(ordered) != len(self.entities):
+                ordered = [entity for entity in ordered if entity.entity_id in self.entities]
+            self._update_visibility(combat_system.drive_combat(self, ordered))
             if self.game_map.match_slots:
                 self.match_result = skirmish_system.evaluate_result(self)
 
@@ -629,8 +632,6 @@ class Simulation:
                 self, removed_entity.owner_id, -removed_entity.profile.income_per_second
             )
         del self.entities[entity_id]
-        for opponent in self.opponents.values():
-            opponent.remove_entity(entity_id)
         if removed_entity.category is EntityCategory.BUILDING:
             self._invalidate_navigation_cache(removed=removed_entity.occupied_cells)
         if entity_id in self.selection.entity_ids:
@@ -682,6 +683,8 @@ class Simulation:
                 construction_system.start_next_construction(self)
 
     def _clear_removed_references(self, removed_ids: set[str]) -> None:
+        for opponent in self.opponents.values():
+            opponent.remove_entities(removed_ids)
         gatherings: dict[tuple[str, Point], list[str]] = {}
         affected = [
             entity.entity_id
@@ -954,7 +957,6 @@ class Simulation:
         if len(cached) < count:
             center = target_center(target)
             blocked = self._building_cells()
-            static_obstacles = self._terrain_obstacles | blocked
             reachable = self._gathering_reachable(target)
             # Leave a unit-width aisle between settled neighbors.
             spacing = unit_radius * 4 + 0.12
@@ -977,36 +979,14 @@ class Simulation:
             # annulus preserves the full-map nearest prefix and established slots.
             while True:
                 points = list(cached)
-                for row in range(
-                    floor(max(-center.y, -search_radius) / row_height),
-                    min(
-                        ceil((self.game_map.height - center.y) / row_height),
-                        floor(search_radius / row_height) + 1,
-                    ),
-                ):
-                    station_y = center.y + row * row_height
-                    offset = (row % 2) * spacing / 2
-                    for column in range(
-                        floor((max(-center.x, -search_radius) - offset) / spacing),
-                        min(
-                            ceil((self.game_map.width - center.x - offset) / spacing),
-                            floor((search_radius - offset) / spacing) + 1,
-                        ),
-                    ):
-                        point = Point(center.x + column * spacing + offset, station_y)
-                        if (
-                            self.game_map.contains(point)
-                            and previous_radius < point.distance_to(center) <= search_radius
-                            and reachable[floor(point.y), floor(point.x)]
-                            and movement_system.position_clear(
-                                point,
-                                unit_radius,
-                                self.game_map.width,
-                                self.game_map.height,
-                                static_obstacles,
-                            )
-                        ):
-                            points.append(point)
+                candidates = self._routes.gathering_candidates(
+                    center, spacing, row_height, search_radius, unit_radius, reachable, blocked
+                )
+                points.extend(
+                    Point(x, y)
+                    for x, y in candidates.tolist()
+                    if previous_radius < hypot(center.x - x, center.y - y) <= search_radius
+                )
                 cached = tuple(sorted(points, key=lambda p: (p.distance_to(center), p.y, p.x)))
                 if len(cached) >= count or search_radius == map_radius:
                     break
@@ -1123,9 +1103,9 @@ class Simulation:
             )
         return self._building_cells_cache
 
-    def _update_visibility(self, positions: dict[str, dict[str, Point]] | None = None) -> None:
+    def _update_visibility(self, sources: dict[str, FloatArray] | None = None) -> None:
         for player_id, (newly_visible, newly_explored, no_longer_visible) in self.visibility.update(
-            self.entities, self.tick, positions_by_owner=positions
+            self.entities, self.tick, sources_by_owner=sources
         ).items():
             if newly_visible or newly_explored or no_longer_visible:
                 self.events.record(

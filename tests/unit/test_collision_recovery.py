@@ -14,6 +14,32 @@ from airts.navigation.collision.solver import advance_positions
 from airts.world._numeric import DENSE_QUERY_MIN_ROWS, BoolArray, FloatArray, IntArray
 
 
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("side", [-1.0, 1.0])
+def test_speed_limited_motion_still_stops_at_each_map_edge(axis: int, side: float) -> None:
+    positions = np.array([[5.0, 5.0], [2.5, 2.5]])
+    positions[0, axis] = 5.0 + side * 4.5
+    targets = positions.copy()
+    targets[:, axis] += side
+    updated, _, _ = advance_positions(
+        positions,
+        targets,
+        targets,
+        np.full(2, 0.4),
+        np.full(2, 0.3),
+        np.ones(2),
+        np.arange(2, dtype=np.int64),
+        np.ones(2, dtype=np.bool_),
+        np.zeros(2, dtype=np.bool_),
+        np.zeros((10, 10), dtype=np.bool_),
+        axis,
+    )
+    expected = positions.copy()
+    expected[0, axis] += side * 0.1
+    expected[1, axis] += side * 0.3
+    np.testing.assert_allclose(updated, expected, rtol=0, atol=1e-10)
+
+
 def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None:
     count = DENSE_QUERY_MIN_ROWS
     ids = np.arange(count, dtype=np.int64)

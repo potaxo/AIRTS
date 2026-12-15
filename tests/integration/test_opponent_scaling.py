@@ -54,23 +54,23 @@ def test_established_empire_keeps_investing_without_a_fixed_size_ceiling(
         if isinstance(job.parameters, ProductionParameters)
         and job.parameters.unit_kind is not EntityKind.BUILDER
     )
-    standing = [
+    batch_sources = [
         job.parameters.factory_id
         for job in simulation.automations.values()
         if isinstance(job.parameters, ProductionParameters)
         and job.parameters.unit_kind is not EntityKind.BUILDER
-        and job.parameters.continuous
+        and not job.parameters.continuous
     ]
     record_property("added_income", added_income)
     record_property("workers", workers)
     record_property("produced_soldiers", produced)
-    record_property("standing_military_sources", len(set(standing)))
+    record_property("military_batch_sources", len(set(batch_sources)))
     assert added_income >= (1 if multiplier == 1 else 4)
     assert produced >= 20
     if multiplier == 1:
         assert workers > 32
     else:
-        assert standing
+        assert batch_sources
 
 
 def test_large_local_army_uses_its_whole_force_and_dispatches_a_mass_attack() -> None:
@@ -124,7 +124,7 @@ def test_committed_mass_army_survives_losses_and_load_without_regrouping() -> No
     assert len(restored.opponents["ai"].field_armies) == opponent_ai.FIELD_ARMY_COUNT
 
 
-def test_rich_background_production_respects_manual_pauses_and_saved_standing_orders() -> None:
+def test_rich_background_batches_respect_manual_pauses_and_survive_save() -> None:
     simulation = established_empire()
     simulation.resources["ai"] = 200000
     manual = simulation.execute(
@@ -138,7 +138,7 @@ def test_rich_background_production_respects_manual_pauses_and_saved_standing_or
     assert simulation.automations[key].status is AutomationStatus.PAUSED
     assert any(
         isinstance(job.parameters, ProductionParameters)
-        and job.parameters.continuous
+        and not job.parameters.continuous
         and job.parameters.factory_id != "factory_0"
         for job in simulation.live_automations
     )

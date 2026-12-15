@@ -407,6 +407,49 @@ def test_cold_repair_search_stays_directed_and_keeps_the_shared_field() -> None:
     assert router.expanded_cell_count == before
 
 
+def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
+    game_map = load_map_data(
+        {
+            "id": "recovery_batch",
+            "name": "Recovery batch",
+            "width": 96,
+            "height": 64,
+            "terrain": {"default": "grass"},
+            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
+        }
+    )
+    router = RoutingService(game_map, maximum_fields=1)
+    reference = RoutingService(game_map)
+    start, warm = Point(2.5, 2.5), Point(6.5, 5.5)
+    resident = router.shared_path(start, warm)
+    empty: frozenset[tuple[int, int]] = frozenset()
+    wall = frozenset((48, y) for y in range(64))
+    requests = [
+        (start, Point(88.5, 31.5), empty),
+        (start, warm, empty),
+        (start, Point(88.5, 31.5), wall),
+        (Point(5.5, 1.5), Point(88.25, 31.25), empty),
+        (start, Point(15.5, 43.5), wall),
+        (start, Point(48.5, 40.5), wall),
+        (Point(2.5, 60.5), Point(64.5, 12.5), empty),
+    ]
+    for batch in (requests, requests[::-1]):
+        paths = router.recovery_paths(batch)
+        for request, path in zip(batch, paths, strict=True):
+            try:
+                expected = reference.shared_path(*request)
+            except PathfindingError as error:
+                assert isinstance(path, PathfindingError)
+                assert str(path) == str(error)
+            else:
+                assert path == expected
+                np.testing.assert_array_equal(path.prefix_costs, expected.prefix_costs)
+        before = router.expanded_cell_count
+        assert router.shared_path(start, warm) == resident
+        assert router.expanded_cell_count == before
+        assert router.cached_field_count == 1
+
+
 def test_local_building_changes_reuse_only_untouched_frontiers() -> None:
     game_map = load_map_data(
         {
@@ -623,3 +666,20 @@ def test_batched_lookahead_matches_individual_checks_on_weighted_corners(
     # Independent worker slices still address the shared, variable-length waypoint array.
     assert router.visible_waypoints(starts * 257, paths * 257, blocked).tolist() == expected * 257
     assert router.visible_waypoints([], [], blocked).tolist() == []
+
+
+def test_packed_lookahead_separates_only_routes_needing_endpoint_exemptions(
+    make_map: Callable[[int], GameMap],
+) -> None:
+    router = RoutingService(make_map(1))
+    blocked = frozenset({(5, 5)})
+    points = np.asarray([[1.5, 0.5], [2.5, 0.5]])
+    rows = np.asarray(
+        [
+            [0.5, 0.5, 0, 0, 2, 2.5, 0.5],
+            [5.5, 5.5, 0, 0, 1, 1.5, 0.5],
+            [0.5, 0.5, 0, 0, 1, 5.5, 5.5],
+        ]
+        * 350
+    )
+    assert router.visible_waypoint_rows(rows, points, blocked).tolist() == [2, -1, -1] * 350

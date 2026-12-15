@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 from math import ceil, hypot, inf, sqrt
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,7 @@ RETREAT_TICKS = 80
 ORDER_RETRY_TICKS = 50
 FORECAST_ROUNDS = 12
 ECONOMY_HORIZON_SECONDS = 20
+MAX_PRODUCTION_BATCH = 30
 MAX_COMMAND_COHORTS = 4
 FIELD_ARMY_SIZE = 300
 FIELD_ARMY_RETENTION_SIZE = 200
@@ -130,7 +132,14 @@ def force_strength(units: Sequence[Entity]) -> float:
     )
 
 
-def engagement_margin(own: Sequence[Entity], enemy: Sequence[Entity]) -> float:
+def engagement_margin(
+    own: Sequence[Entity],
+    enemy: Sequence[Entity],
+    *,
+    own_center: Point | None = None,
+    own_strength: float | None = None,
+    enemy_strength: float | None = None,
+) -> float:
     """Positive means favorable, negative means retreat; work is linear in force size.
 
     Clear advantages use a strength estimate. Close fights use twelve aggregate
@@ -142,12 +151,12 @@ def engagement_margin(own: Sequence[Entity], enemy: Sequence[Entity]) -> float:
         return 1.0
     if not own:
         return -1.0
-    own_strength, enemy_strength = force_strength(own), force_strength(enemy)
+    own_strength = force_strength(own) if own_strength is None else own_strength
+    enemy_strength = force_strength(enemy) if enemy_strength is None else enemy_strength
     ratio = own_strength / max(1.0, enemy_strength)
     if ratio >= 1.5 or ratio <= 0.65:
         return ratio - 1
-    own_center, enemy_center = _center(own), _center(enemy)
-    distance = own_center.distance_to(enemy_center)
+    distance = (own_center or _center(own)).distance_to(_center(enemy))
 
     def profile(units: Sequence[Entity], opposing: Sequence[Entity]) -> tuple[float, float, float]:
         health = sum(unit.health for unit in units)
@@ -235,6 +244,29 @@ class _DecisionWorld:
 
 
 @dataclass(slots=True)
+class _SquadSnapshot:
+    members: list[Entity]
+    totals: Point | None = None
+    center: Point | None = None
+    strength: float | None = None
+
+    def position_totals(self) -> Point:
+        if self.totals is None:
+            # Squad membership is restricted to mobile units, whose selection
+            # center is their position.
+            self.totals = Point(
+                sum(unit.position.x for unit in self.members),
+                sum(unit.position.y for unit in self.members),
+            )
+        return self.totals
+
+    def force_strength(self) -> float:
+        if self.strength is None:
+            self.strength = force_strength(self.members)
+        return self.strength
+
+
+@dataclass(slots=True)
 class _Decision:
     simulation: Simulation
     owner_id: str
@@ -243,16 +275,17 @@ class _Decision:
     home: Point
     rally: Point
     orders: int = 0
-    production_lanes: frozenset[Cell] = frozenset()
+    _production_lanes: BoolArray | None = None
     placement_checks: dict[EntityKind, int] = field(default_factory=dict)
     production_demand: tuple[dict[EntityKind, int], int] | None = None
+    production_requested: set[str] = field(default_factory=set)
     enemy_positions: tuple[tuple[Entity, ...], FloatArray] | None = None
     staging_points: dict[Point, Point] = field(default_factory=dict)
     staging_obstacles: frozenset[Cell] | None = None
     producer_boxes: FloatArray | None = None
-    squad_members: dict[int, list[Entity]] = field(default_factory=dict)
-    squad_centers: dict[int, Point] = field(default_factory=dict)
+    squad_snapshots: dict[int, _SquadSnapshot] = field(default_factory=dict)
     threat_cache: dict[tuple[Point, float], list[Entity]] = field(default_factory=dict)
+    threat_strengths: dict[Point, float] = field(default_factory=dict)
     owned_by_kind: dict[EntityKind, list[Entity]] = field(init=False)
     buildings: tuple[Entity, ...] = field(init=False)
     builders: tuple[Entity, ...] = field(init=False)
@@ -268,9 +301,7 @@ class _Decision:
     reserved_cells: dict[tuple[tuple[EntityKind, Point], ...], frozenset[Cell]] = field(
         default_factory=dict
     )
-    placement_masks: dict[tuple[frozenset[Cell], frozenset[Cell]], BoolArray] = field(
-        default_factory=dict
-    )
+    placement_masks: dict[frozenset[Cell], BoolArray] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Command submission cannot move bodies or finish production in this
@@ -334,6 +365,25 @@ class _Decision:
         index = _nearest_enemy_index(coordinates, float(point.x), float(point.y))
         return enemies[index] if index >= 0 else None
 
+    @property
+    def production_lanes(self) -> BoolArray:
+        """Keep factory exits open without constructing sets of individual tiles."""
+        if self._production_lanes is None:
+            game_map = self.simulation.game_map
+            mask = np.zeros((game_map.height, game_map.width), dtype=np.bool_)
+            sources = [(unit.kind, unit.position) for unit in self.producers]
+            sources.extend(
+                (job.building_kind, job.position)
+                for job in _pending_construction(self)
+                if job.building_kind.production_kinds
+            )
+            for kind, point in sources:
+                x, y = int(point.x), int(point.y)
+                width, height = kind.profile.footprint
+                mask[max(0, y - 1) : y + height + 1, max(0, x - 1) : x + width + 1] = True
+            self._production_lanes = mask
+        return self._production_lanes
+
     def submit(self, command: Command) -> CommandResult | None:
         if self.orders >= MAX_ORDERS:
             return None
@@ -346,6 +396,7 @@ class _Decision:
         self.reserved_cells.clear()
         self.placement_masks.clear()
         if isinstance(command, CreateConstructionCommand):
+            self._production_lanes = None
             self.staging_points.clear()
             self.staging_obstacles = None
         return self.simulation._execute_command(command, record=False)
@@ -359,9 +410,28 @@ class _Decision:
             ]
         return self.threat_cache[query]
 
-    def margin(self, own: Sequence[Entity], enemy: Sequence[Entity]) -> float:
+    def threat_strength(self, point: Point) -> float:
+        if point not in self.threat_strengths:
+            self.threat_strengths[point] = force_strength(self.threats(point))
+        return self.threat_strengths[point]
+
+    def margin(
+        self,
+        own: Sequence[Entity],
+        enemy: Sequence[Entity],
+        *,
+        own_center: Point | None = None,
+        own_strength: float | None = None,
+        enemy_strength: float | None = None,
+    ) -> float:
         self.simulation._opponent_forecast_count += 1
-        return engagement_margin(own, enemy)
+        return engagement_margin(
+            own,
+            enemy,
+            own_center=own_center,
+            own_strength=own_strength,
+            enemy_strength=enemy_strength,
+        )
 
 
 def drive_opponents(simulation: Simulation) -> None:
@@ -414,7 +484,6 @@ def drive_opponents(simulation: Simulation) -> None:
         decision.orders = simulation._opponent_command_count
         if slot not in due:
             if _has_surplus(_available_cash(decision)):
-                decision.production_lanes = _production_lanes(decision)
                 threatened = _base_threatened(decision)
                 _refresh_growth_credit(decision)
                 _plan_production(decision, threatened=threatened, order_limit=decision.orders + 1)
@@ -427,7 +496,6 @@ def drive_opponents(simulation: Simulation) -> None:
                 ):
                     _plan_growth(decision, threatened=threatened, order_limit=decision.orders + 1)
             continue
-        decision.production_lanes = _production_lanes(decision)
         threat = _base_threat(decision)
         frontier = _frontier(decision)
         decision.rally = _staging_point(decision, frontier)
@@ -590,24 +658,6 @@ def _safe_point(decision: _Decision, desired: Point, radius: int) -> Point | Non
     return None
 
 
-def _production_lanes(decision: _Decision) -> frozenset[Cell]:
-    cells: set[Cell] = set()
-    sources = [(entity.kind, entity.position) for entity in decision.producers]
-    sources.extend(
-        (job.building_kind, job.position)
-        for job in _pending_construction(decision)
-        if job.building_kind.production_kinds
-    )
-    for kind, position in sources:
-        width, height = kind.profile.footprint
-        cells.update(
-            (x, y)
-            for y in range(int(position.y) - 1, int(position.y) + height + 1)
-            for x in range(int(position.x) - 1, int(position.x) + width + 1)
-        )
-    return frozenset(cells)
-
-
 def _near_producer(decision: _Decision, point: Point) -> bool:
     if decision.producer_boxes is None:
         decision.producer_boxes = np.asarray(
@@ -700,25 +750,30 @@ def _exit_clearance(
     return best
 
 
-def _members(decision: _Decision, squad: Squad) -> list[Entity]:
+def _squad_snapshot(decision: _Decision, squad: Squad) -> _SquadSnapshot:
     key = id(squad)
-    if key not in decision.squad_members:
-        decision.squad_members[key] = [
-            decision.simulation.entities[key] for key in squad.entity_ids
-        ]
-    return decision.squad_members[key]
+    snapshot = decision.squad_snapshots.get(key)
+    if snapshot is None:
+        snapshot = _SquadSnapshot([decision.simulation.entities[key] for key in squad.entity_ids])
+        decision.squad_snapshots[key] = snapshot
+    return snapshot
+
+
+def _members(decision: _Decision, squad: Squad) -> list[Entity]:
+    return _squad_snapshot(decision, squad).members
 
 
 def _squad_center(decision: _Decision, squad: Squad) -> Point:
-    key = id(squad)
-    if key not in decision.squad_centers:
-        decision.squad_centers[key] = _center(_members(decision, squad))
-    return decision.squad_centers[key]
+    snapshot = _squad_snapshot(decision, squad)
+    if snapshot.center is None:
+        totals = snapshot.position_totals()
+        count = len(snapshot.members)
+        snapshot.center = Point(totals.x / count, totals.y / count)
+    return snapshot.center
 
 
 def _forget_squad(decision: _Decision, squad: Squad) -> None:
-    decision.squad_members.pop(id(squad), None)
-    decision.squad_centers.pop(id(squad), None)
+    decision.squad_snapshots.pop(id(squad), None)
 
 
 def _repair_wounded(decision: _Decision) -> None:
@@ -740,10 +795,10 @@ def _assign_squads(decision: _Decision) -> None:
     simulation, memory = decision.simulation, decision.memory
     army = {
         entity.entity_id: entity
-        for entity in decision.owned
-        if entity.is_movable
-        and entity.kind.profile.attack_damage > 0
-        and entity.entity_id not in simulation.assignments
+        for kind, members in decision.owned_by_kind.items()
+        if kind.profile.movable and kind.profile.attack_damage > 0
+        for entity in members
+        if entity.entity_id not in simulation.assignments
     }
     assigned: set[str] = set()
     for squad in (memory.reserve, *memory.squads):
@@ -794,7 +849,7 @@ def _assign_squads(decision: _Decision) -> None:
         key=lambda unit: (unit.position.distance_to(decision.rally), unit.entity_id),
     )
     reserve_size = min(4, len(army) // 16) if len(army) >= 32 else 0
-    if not any(not entity.is_movable for entity in decision.owned):
+    if not decision.buildings:
         reserve_size = 0
     while len(memory.reserve.entity_ids) > reserve_size:
         available.append(army[memory.reserve.entity_ids.pop()])
@@ -954,8 +1009,10 @@ def _choose_target(
     infrastructure: bool = False,
     candidate_limit: int = MAX_TARGET_CANDIDATES,
     flank: bool = False,
+    center: Point | None = None,
+    strength: float | None = None,
 ) -> Entity | None:
-    center = _center(units)
+    center = center or _center(units)
     enemies = decision.enemies
     if infrastructure:
         buildings = [enemy for enemy in enemies if not enemy.is_movable]
@@ -993,7 +1050,16 @@ def _choose_target(
             decision.simulation._building_cells(),
         ):
             continue
-        margin = decision.margin(units, decision.threats(enemy.selection_position))
+        threats = decision.threats(enemy.selection_position)
+        if threats and strength is None:
+            strength = force_strength(units)
+        margin = decision.margin(
+            units,
+            threats,
+            own_center=center,
+            own_strength=strength,
+            enemy_strength=decision.threat_strength(enemy.selection_position) if threats else None,
+        )
         if margin < -0.1:
             continue
         score = (
@@ -1093,8 +1159,7 @@ def _order_groups(
                     unit.move_target is None
                     or unit.move_target.distance_to(point) <= ASSEMBLY_RADIUS
                 )
-                and decision.simulation.game_map.cell_for(unit.position)
-                not in decision.production_lanes
+                and not decision.production_lanes[int(unit.position.y), int(unit.position.x)]
                 and decision.simulation.game_map.cell_for(unit.position) not in work_sites
                 for unit in units
             ):
@@ -1126,19 +1191,25 @@ def _drive_army(
 ) -> None:
     groups = decision.memory.squads
     if not groups:
+        decision.memory.field_armies.clear()
+        return
+    if decision.orders >= min(order_limit, MAX_ORDERS):
+        _prune_field_armies(decision.memory, groups, sum(len(squad.entity_ids) for squad in groups))
+        # Allow one rescue beyond the economy turn's tactical quota, while retaining
+        # an economy slot. A damaged producer needs help before the next rotation.
+        if (
+            decision.orders < MAX_ORDERS - 1
+            and threat is not None
+            and _producer_needs_rescue(decision, threat)
+            and not _reserve_covers(decision, threat)
+        ):
+            _send_base_rescue(decision, groups, threat, decision.orders + 1)
         return
     _organize_field_armies(decision)
     guarded: set[str] = set()
-    if threat is not None:
-        guards = _members(decision, decision.memory.reserve)
-        raiders = decision.threats(threat.position)
-        if (
-            guards
-            and _center(guards).distance_to(threat.position) <= 2 * LOCAL_RADIUS
-            and force_strength(guards) >= force_strength(raiders) * 1.3
-        ):
-            guarded = {unit.entity_id for unit in raiders}
-            threat = None
+    if threat is not None and _reserve_covers(decision, threat):
+        guarded = {unit.entity_id for unit in decision.threats(threat.position)}
+        threat = None
     ceiling = min(
         MAX_ORDERS,
         order_limit,
@@ -1150,38 +1221,65 @@ def _drive_army(
         ),
     )
     if threat is not None:
-        # Rescue uses the nearest sufficient force, not every offensive cohort.
-        support = {id(squad) for army in decision.memory.field_armies[3:] for squad in army.squads}
-        responding = sorted(
-            groups,
-            key=lambda squad: (
-                _squad_center(decision, squad).distance_to(threat.position)
-                * (0.8 if id(squad) in support else 1.0),
-                squad.entity_ids[0],
-            ),
-        )
-        needed = force_strength(decision.threats(threat.position)) * 1.6
-        defenders: list[Squad] = []
-        strength = 0.0
-        for squad in responding:
-            defenders.append(squad)
-            strength += force_strength(_members(decision, squad))
-            if strength >= needed:
-                break
-        field = [squad for squad in groups if squad not in defenders]
-        point, attack = _defense_order(decision, threat)
-        _order_groups(
-            decision,
-            sorted(defenders, key=lambda squad: squad.last_order_tick),
-            SquadPhase.DEFENDING,
-            point,
-            threat,
-            min(ceiling, decision.orders + 1) if field else ceiling,
-            attack=attack,
-        )
-        groups = field
-    if groups:
+        groups = _send_base_rescue(decision, groups, threat, ceiling)
+    if groups and decision.orders < ceiling:
         _drive_field_army(decision, groups, guarded, ceiling)
+
+
+def _producer_needs_rescue(decision: _Decision, threat: Entity) -> bool:
+    return any(
+        asset.is_complete
+        and asset.health <= asset.profile.max_health / 2
+        and asset.last_attacker_id == threat.entity_id
+        and asset.last_attacked_tick is not None
+        and decision.simulation.tick - asset.last_attacked_tick <= DECISION_TICKS
+        for asset in decision.producers
+    )
+
+
+def _reserve_covers(decision: _Decision, threat: Entity) -> bool:
+    reserve = decision.memory.reserve
+    guards = _squad_snapshot(decision, reserve)
+    return (
+        bool(guards.members)
+        and _squad_center(decision, reserve).distance_to(threat.position) <= 2 * LOCAL_RADIUS
+        and guards.force_strength() >= decision.threat_strength(threat.position) * 1.3
+    )
+
+
+def _send_base_rescue(
+    decision: _Decision, groups: list[Squad], threat: Entity, ceiling: int
+) -> list[Squad]:
+    support = {id(squad) for army in decision.memory.field_armies[3:] for squad in army.squads}
+    responding = sorted(
+        groups,
+        key=lambda squad: (
+            _squad_center(decision, squad).distance_to(threat.position)
+            * (0.8 if id(squad) in support else 1.0),
+            squad.entity_ids[0],
+        ),
+    )
+    needed = decision.threat_strength(threat.position) * 1.6
+    defenders: list[Squad] = []
+    strength = 0.0
+    for squad in responding:
+        defenders.append(squad)
+        strength += _squad_snapshot(decision, squad).force_strength()
+        if strength >= needed:
+            break
+    defending_ids = {id(squad) for squad in defenders}
+    field = [squad for squad in groups if id(squad) not in defending_ids]
+    point, attack = _defense_order(decision, threat)
+    _order_groups(
+        decision,
+        sorted(defenders, key=lambda squad: squad.last_order_tick),
+        SquadPhase.DEFENDING,
+        point,
+        threat,
+        min(ceiling, decision.orders + 1) if field else ceiling,
+        attack=attack,
+    )
+    return field
 
 
 def _drive_field_army(
@@ -1385,6 +1483,26 @@ class _ArmyView:
     squads: list[Squad]
     units: list[Entity]
     center: Point
+    totals: Point
+    snapshots: list[_SquadSnapshot]
+    strength: float | None = None
+
+    def force_strength(self) -> float:
+        if self.strength is None:
+            self.strength = sum(snapshot.force_strength() for snapshot in self.snapshots)
+        return self.strength
+
+
+def _prune_field_armies(memory: OpponentState, groups: list[Squad], count: int) -> None:
+    if count < FIELD_ARMY_RETENTION_SIZE:
+        memory.field_armies.clear()
+        return
+    live = {id(squad) for squad in groups}
+    for army in memory.field_armies:
+        army.squads = [squad for squad in army.squads if id(squad) in live]
+        if not army.squads:
+            army.objective_id = None
+            army.plan_tick = army.update_tick = -1
 
 
 def _organize_field_armies(decision: _Decision) -> None:
@@ -1402,13 +1520,7 @@ def _organize_field_armies(decision: _Decision) -> None:
     ):
         memory.field_armies.clear()
         return
-    live = {id(squad) for squad in groups}
-    for army in memory.field_armies:
-        army.squads = [squad for squad in army.squads if id(squad) in live]
-        if not army.squads:
-            army.objective_id = None
-            army.plan_tick = -1
-            army.update_tick = -1
+    _prune_field_armies(memory, groups, count)
     assigned = {id(squad) for army in memory.field_armies for squad in army.squads}
     available = sorted(
         (squad for squad in groups if id(squad) not in assigned),
@@ -1438,10 +1550,12 @@ def _organize_field_armies(decision: _Decision) -> None:
             memory.field_armies.append(FieldArmy([seed]))
     if available:
         strengths = [
-            sum(force_strength(_members(decision, squad)) for squad in army.squads)
+            sum(_squad_snapshot(decision, squad).force_strength() for squad in army.squads)
             for army in memory.field_armies
         ]
-        incoming = [(squad, force_strength(_members(decision, squad))) for squad in available]
+        incoming = [
+            (squad, _squad_snapshot(decision, squad).force_strength()) for squad in available
+        ]
         desired = (sum(strengths) + sum(strength for _, strength in incoming)) / FIELD_ARMY_COUNT
         obstacles = decision.simulation._building_cells()
         for squad, strength in incoming:
@@ -1490,10 +1604,23 @@ def _army_views(decision: _Decision, groups: list[Squad]) -> list[_ArmyView]:
     views = []
     for index, army in enumerate(decision.memory.field_armies):
         cohorts = [squad for squad in army.squads if id(squad) in field]
-        units = [unit for squad in cohorts for unit in _members(decision, squad)]
+        snapshots = [_squad_snapshot(decision, squad) for squad in cohorts]
+        units = list(chain.from_iterable(snapshot.members for snapshot in snapshots))
         if units:
-            views.append(_ArmyView(index, army, cohorts, units, _center(units)))
+            positions = [snapshot.position_totals() for snapshot in snapshots]
+            totals = Point(sum(point.x for point in positions), sum(point.y for point in positions))
+            center = Point(totals.x / len(units), totals.y / len(units))
+            views.append(_ArmyView(index, army, cohorts, units, center, totals, snapshots))
     return views
+
+
+def _campaign_center(views: Sequence[_ArmyView]) -> Point:
+    if len(views) == 1:
+        return views[0].center
+    count = sum(len(view.units) for view in views)
+    return Point(
+        sum(view.totals.x for view in views) / count, sum(view.totals.y for view in views) / count
+    )
 
 
 def _campaign_objectives(decision: _Decision, views: list[_ArmyView]) -> None:
@@ -1518,7 +1645,11 @@ def _campaign_objectives(decision: _Decision, views: list[_ArmyView]) -> None:
             objectives[0]
             if objectives
             else _choose_target(
-                decision, [unit for view in views for unit in view.units], infrastructure=True
+                decision,
+                list(chain.from_iterable(view.units for view in views)),
+                infrastructure=True,
+                center=_campaign_center(views),
+                strength=sum(view.force_strength() for view in views),
             )
         )
         if target is not None:
@@ -1536,7 +1667,13 @@ def _campaign_objectives(decision: _Decision, views: list[_ArmyView]) -> None:
                     or view.army.objective_id not in decision.simulation.entities
                     or tick - view.army.plan_tick >= STRATEGY_TICKS
                 ):
-                    alternative = _choose_target(decision, view.units, infrastructure=True)
+                    alternative = _choose_target(
+                        decision,
+                        view.units,
+                        infrastructure=True,
+                        center=view.center,
+                        strength=view.force_strength(),
+                    )
                     view.army.objective_id = None if alternative is None else alternative.entity_id
                     view.army.plan_tick = tick
         return
@@ -1553,7 +1690,7 @@ def _campaign_objectives(decision: _Decision, views: list[_ArmyView]) -> None:
     initial = all(view.army.plan_tick < 0 for view in views)
     for view in pending if initial else pending[:1]:
         nearby = [
-            unit
+            other
             for other in [view, *(other for other in views if other is not view)]
             if other.center.distance_to(view.center) <= 2 * ARMY_RADIUS
             and decision.simulation._routes.can_reach_any(
@@ -1561,14 +1698,15 @@ def _campaign_objectives(decision: _Decision, views: list[_ArmyView]) -> None:
                 (other.units[0].position,),
                 decision.simulation._building_cells(),
             )
-            for unit in other.units
         ]
         target = _choose_target(
             decision,
-            nearby,
+            list(chain.from_iterable(other.units for other in nearby)),
             infrastructure=True,
             candidate_limit=1 if initial else MAX_TARGET_CANDIDATES,
             flank=view.index == 2,
+            center=_campaign_center(nearby),
+            strength=sum(other.force_strength() for other in nearby),
         )
         current = decision.simulation.entities.get(view.army.objective_id or "")
         if current is not None and not decision.simulation._routes.can_reach_any(
@@ -1665,7 +1803,6 @@ def _drive_campaigns(
                 decision.simulation._building_cells(),
             )
         ]
-        units = [unit for other in coalition for unit in other.units]
         contacts = {unit.entity_id: unit for unit in decision.threats(view.center)}
         for squad in view.squads[:3]:
             contacts.update(
@@ -1683,7 +1820,16 @@ def _drive_campaigns(
             and (not anchors or any(unit.position.distance_to(p) <= CONTACT_LEASH for p in anchors))
         ]
         if local:
-            margin = decision.margin(units, local)
+            units = list(chain.from_iterable(other.units for other in coalition))
+            strength = sum(other.force_strength() for other in coalition)
+            hostile_strength = force_strength(local)
+            margin = decision.margin(
+                units,
+                local,
+                own_center=_campaign_center(coalition) if coalition else None,
+                own_strength=strength,
+                enemy_strength=hostile_strength,
+            )
             cohorts = [squad for other in coalition for squad in other.squads]
             contact = min(
                 local,
@@ -1696,7 +1842,7 @@ def _drive_campaigns(
                     squad.target_id = target.entity_id
                 continue
             if (
-                force_strength(local) >= force_strength(units) * 0.15
+                hostile_strength >= strength * 0.15
                 or view.center.distance_to(contact.position) <= contact.profile.attack_range + 3
             ):
                 previous = {
@@ -2266,7 +2412,6 @@ def _plan_surplus_growth(
                 decision.memory.growth_credit -= kind.profile.construction_cost
                 builders.remove(builder)
                 pending = _pending_construction(decision)
-                decision.production_lanes = _production_lanes(decision)
     if decision.orders < ceiling:
         # Front-line combat must not veto upgrades at safe rear income buildings.
         _start_income_upgrade(decision, _income_upgrade_goal(decision, threatened=False))
@@ -2448,13 +2593,14 @@ def _construction_site(
             for dy in range(-10, 11, 2)
             for dx in range(-10, 11, 2)
         ]
-    mask_key = reserved, decision.production_lanes
-    blocked_mask = decision.placement_masks.get(mask_key)
+    blocked_mask = decision.placement_masks.get(reserved)
     if blocked_mask is None:
-        blocked_mask = simulation._routes.obstacle_mask(
-            simulation._building_cells() | reserved | decision.production_lanes
+        # Own the union. The routing mask is shared and must remain read-only.
+        blocked_mask = (
+            simulation._routes.obstacle_mask(simulation._building_cells() | reserved)
+            | decision.production_lanes
         )
-        decision.placement_masks[mask_key] = blocked_mask
+        decision.placement_masks[reserved] = blocked_mask
     fixed_extractor = (
         kind is EntityKind.RESOURCE_GENERATOR and simulation.game_map.resource_sites is not None
     )
@@ -2493,8 +2639,6 @@ def _construction_site(
         cells = footprint_cells(kind, point)
         if (
             point in claimed
-            or reserved & cells
-            or decision.production_lanes & cells
             or any(
                 simulation.entities[key].is_movable
                 for cell in cells
@@ -2509,7 +2653,7 @@ def _construction_site(
             enemy.selection_position.distance_to(point) < 24 for enemy in decision.enemy_producers
         ):
             continue
-        blocked = simulation._building_cells() | reserved | footprint_cells(kind, point)
+        blocked = simulation._building_cells() | reserved | cells
         width, height = kind.profile.footprint
         approaches = tuple(
             Point(float(x) + 0.5, float(y) + 0.5)
@@ -2559,6 +2703,9 @@ def _production_demand(decision: _Decision) -> tuple[dict[EntityKind, int], int]
 def _plan_production(
     decision: _Decision, *, threatened: bool, order_limit: int = MAX_ORDERS
 ) -> None:
+    ceiling = min(MAX_ORDERS, order_limit)
+    if decision.orders >= ceiling:
+        return
     simulation, memory = decision.simulation, decision.memory
     counts, committed = _production_demand(decision)
     income = building_income_per_second(simulation, decision.owner_id)
@@ -2619,8 +2766,13 @@ def _plan_production(
         else _composition_goal(decision, counts, military_funds=military_funds)
     )
     for source in sources:
-        if decision.orders >= min(MAX_ORDERS, order_limit):
+        if decision.orders >= ceiling:
             break
+        if source.entity_id in decision.production_requested or any(
+            isinstance(job.parameters, ProductionParameters) and not job.parameters.continuous
+            for job in simulation.production_queue(source.entity_id)
+        ):
+            continue
         loop = simulation.continuous_production(source.entity_id)
         if loop is not None:
             key = loop.automation_id
@@ -2645,12 +2797,6 @@ def _plan_production(
                     memory.budget_paused_ids.remove(key)
             if loop.status is not AutomationStatus.PAUSED:
                 free = max(0, free - cost)
-        jobs = simulation.production_queue(source.entity_id)
-        if any(
-            isinstance(job.parameters, ProductionParameters) and not job.parameters.continuous
-            for job in jobs
-        ):
-            continue
         builder_target = desired_builders
         if surplus and not centers:
             combat_count = sum(
@@ -2700,22 +2846,39 @@ def _plan_production(
             continue
         if loop is not None and not managed_loop and kind is EntityKind.LIGHT_TANK:
             continue
-        continuous = surplus and kind is not EntityKind.BUILDER
-        count = (
-            1
-            if continuous
-            else min(
-                3 if kind is EntityKind.LIGHT_TANK else 1, free // kind.profile.production_cost
-            )
-        )
+        affordable = free // kind.profile.production_cost
         if kind is EntityKind.BUILDER:
             count = min(
                 6 if surplus else 2,
                 builder_target - counts[kind],
-                free // kind.profile.production_cost,
+                affordable,
             )
+        else:
+            # A short funded commitment gives each idle source an opportunity
+            # to adjust its next batch as the military mix changes.
+            limit = (
+                min(
+                    MAX_PRODUCTION_BATCH,
+                    ceil(
+                        ECONOMY_HORIZON_SECONDS
+                        * simulation.TICKS_PER_SECOND
+                        / kind.profile.production_ticks
+                    ),
+                )
+                if surplus
+                else 3
+                if kind is EntityKind.LIGHT_TANK
+                else 1
+            )
+            if kind is EntityKind.LIGHT_TANK and backbone < 8:
+                limit = min(limit, 8 - backbone)
+            elif counts[kind] == 0 and kind is not EntityKind.LIGHT_TANK:
+                # Introduce missing roles without tying up the factory for a full batch.
+                limit = 1
+            count = min(limit, affordable)
         if count <= 0:
             continue
+        decision.production_requested.add(source.entity_id)
         result = decision.submit(
             CreateProductionCommand(
                 source.entity_id,
@@ -2723,23 +2886,14 @@ def _plan_production(
                 count,
                 owner_id=decision.owner_id,
                 title="AI production",
-                continuous=continuous,
                 rally_point=_staging_point(decision, source.selection_position),
             )
         )
         if result is not None and result.accepted:
-            counts[kind] += (
-                ceil(
-                    ECONOMY_HORIZON_SECONDS
-                    * simulation.TICKS_PER_SECOND
-                    / kind.profile.production_ticks
-                )
-                if continuous
-                else count
-            )
-            free -= (1 if continuous else count) * kind.profile.production_cost
+            counts[kind] += count
+            free -= count * kind.profile.production_cost
             if kind in {EntityKind.LIGHT_TANK, EntityKind.HEAVY_TANK}:
-                backbone += 1 if continuous else count
+                backbone += count
             military_goal = (
                 EntityKind.LIGHT_TANK
                 if backbone < 8

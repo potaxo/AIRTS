@@ -125,7 +125,7 @@ def assign(
 def manual_override_many(simulation: Simulation, entity_ids: tuple[str, ...]) -> None:
     construction_membership.cancel_queued_construction(simulation, entity_ids)
     affected: dict[str, set[str]] = {}
-    previous: dict[str, tuple[str | None, str | None]] = {}
+    previous: dict[str, tuple[str, str | None]] = {}
     for entity_id in entity_ids:
         automation_id = simulation.assignments.pop(entity_id, None)
         entity = simulation.entities[entity_id]
@@ -135,9 +135,11 @@ def manual_override_many(simulation: Simulation, entity_ids: tuple[str, ...]) ->
         entity.attack_gather_point = None
         entity.attack_target_id = None
         entity.pursue_target = False
-        if (entity.profile.movable and entity.profile.can_repair) or entity.profile.can_reclaim:
-            entity.repair_target_id = None
-            entity.reclaim_target_id = None
+        if entity.repair_target_id is not None or entity.reclaim_target_id is not None:
+            profile = entity.profile
+            if (profile.movable and profile.can_repair) or profile.can_reclaim:
+                entity.repair_target_id = None
+                entity.reclaim_target_id = None
         entity.clear_recovery_request()
         entity.hold_anchor = None
         entity.defend_arrived = False
@@ -145,9 +147,11 @@ def manual_override_many(simulation: Simulation, entity_ids: tuple[str, ...]) ->
         entity.recovery_blocked_cells = None
         entity.recovery_retry_tick = entity.contact_wait_ticks = 0
         suspended_id = simulation.suspended_assignments.pop(entity_id, None)
-        previous[entity_id] = (automation_id, suspended_id)
-        for affected_id in {item for item in (automation_id, suspended_id) if item is not None}:
-            affected.setdefault(affected_id, set()).add(entity_id)
+        if automation_id is not None:
+            previous[entity_id] = (automation_id, suspended_id)
+            affected.setdefault(automation_id, set()).add(entity_id)
+        if suspended_id is not None:
+            affected.setdefault(suspended_id, set()).add(entity_id)
     for affected_id, removed_ids in sorted(affected.items()):
         automation = simulation.automations[affected_id]
         if automation.kind is AutomationKind.PRODUCTION:
@@ -160,8 +164,6 @@ def manual_override_many(simulation: Simulation, entity_ids: tuple[str, ...]) ->
             automation_runtime.refresh_gathering_formation(simulation, automation)
             handle_automation_without_entities(simulation, automation)
     for entity_id, (automation_id, suspended_id) in previous.items():
-        if automation_id is None:
-            continue
         simulation.events.record(
             simulation.tick,
             EventType.MANUAL_OVERRIDE,

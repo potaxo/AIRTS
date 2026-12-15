@@ -61,11 +61,12 @@ class OpponentState:
     budget_tick: int = 0
     field_armies: list[FieldArmy] = field(default_factory=list, compare=False, repr=False)
 
-    def remove_entity(self, entity_id: str) -> None:
+    def remove_entities(self, entity_ids: set[str]) -> None:
+        """Drop a phase's casualties in one pass over the live squads."""
         for squad in (self.reserve, *self.squads):
-            if entity_id in squad.entity_ids:
-                squad.entity_ids.remove(entity_id)
-            if squad.target_id == entity_id:
+            if not entity_ids.isdisjoint(squad.entity_ids):
+                squad.entity_ids[:] = [key for key in squad.entity_ids if key not in entity_ids]
+            if squad.target_id in entity_ids:
                 squad.target_id = None
 
     def to_dict(self) -> dict[str, object]:

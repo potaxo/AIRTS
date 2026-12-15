@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import hypot
+from math import floor, hypot
 from typing import TYPE_CHECKING
 
 from airts.contracts.automations import (
@@ -47,7 +47,7 @@ PATROL_STALL_TICKS = 12
 class AutomationQueries:
     """Derived queries shared only within one position-stable automation pass."""
 
-    enemy_indexes: dict[str, tuple[dict[str, Point], SpatialIndex]] = field(default_factory=dict)
+    enemy_indexes: dict[str, SpatialIndex] = field(default_factory=dict)
     patrol_enemies: dict[str, dict[str, Point]] = field(default_factory=dict)
     damaged_buildings: dict[str, dict[str, Point]] = field(default_factory=dict)
     source_indexes: dict[tuple[str, bool], SpatialIndex] = field(default_factory=dict)
@@ -634,32 +634,45 @@ def drive_defend(
     )
     enemy_ids: dict[str, str | None] = {}
     if responding:
-        snapshot = queries.enemy_indexes.get(automation.owner_id)
-        if snapshot is None:
-            enemies = {
-                key: e.position
-                for key, e in simulation.entities.items()
-                if simulation.are_hostile(e.owner_id, automation.owner_id)
-            }
-            snapshot = enemies, SpatialIndex(enemies)
-            queries.enemy_indexes[automation.owner_id] = snapshot
-        enemies, enemy_index = snapshot
+        # A small defensive perimeter only needs occupants of cells touching its
+        # query disks. Wide fronts share the full index for this automation pass.
+        owner = automation.owner_id
+        radius = simulation.DEFEND_RESPONSE_RADIUS
+        stations = [parameters.stations[key] for key in responding]
+        enemy_index = queries.enemy_indexes.get(owner)
+        if enemy_index is None:
+            left = floor(min(p.x for p in stations) - radius)
+            right = floor(max(p.x for p in stations) + radius) + 1
+            top = floor(min(p.y for p in stations) - radius)
+            bottom = floor(max(p.y for p in stations) + radius) + 1
+            local = (right - left) * (bottom - top) < len(simulation.entities)
+            candidates = (
+                simulation.occupancy.occupants_in(left, top, right, bottom)
+                if local
+                else simulation.entities.keys()
+            )
+            enemy_index = SpatialIndex(
+                {
+                    key: e.position
+                    for key in candidates
+                    if simulation.are_hostile((e := simulation.entities[key]).owner_id, owner)
+                }
+            )
+            if not local:
+                queries.enemy_indexes[owner] = enemy_index
         enemy_ids.update(
             zip(
                 responding,
-                enemy_index.nearest_many(
-                    tuple(
-                        (parameters.stations[key], simulation.DEFEND_RESPONSE_RADIUS)
-                        for key in responding
-                    )
-                ),
+                enemy_index.nearest_many(tuple((p, radius) for p in stations)),
                 strict=True,
             )
         )
         attacked = {
             e.entity_id: e.position
             for key in station_distances
-            if (e := simulation.entities[key]).last_attacker_id in enemies
+            if (e := simulation.entities[key]).last_attacker_id is not None
+            and (attacker := simulation.entities.get(e.last_attacker_id)) is not None
+            and simulation.are_hostile(attacker.owner_id, owner)
             and e.last_attacked_tick is not None
             and simulation.tick - e.last_attacked_tick <= simulation.DEFEND_ATTACK_MEMORY_TICKS
         }
@@ -678,7 +691,7 @@ def drive_defend(
                 entity = simulation.entities[key]
                 if (
                     enemy is not None
-                    and entity.position.distance_to(enemies[enemy])
+                    and entity.position.distance_to(simulation.entities[enemy].position)
                     <= entity.kind.profile.attack_range
                 ):
                     enemy_ids[key] = None

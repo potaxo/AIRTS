@@ -36,7 +36,8 @@ def test_grouped_batches_preserve_hostility_radius_and_id_ties(spread: float) ->
         "b": {"b": Point(-spread, 0)},
         "ally": {"near": Point(0, 0)},
     }
-    index = GroupedSpatialIndex(groups)
+    index = GroupedSpatialIndex()
+    _refresh(index, groups)
     queries = np.asarray([(0.0, 0.0, spread), (0.0, 0.0, spread / 2)] * 1_025)
     assert index.nearest_many_array(queries, ("b", "a")) == ("a1", None) * 1_025
     assert index.nearest_many_array(queries, ()) == (None,) * len(queries)
@@ -67,13 +68,26 @@ def test_intersection_queries_match_exact_disk_union_in_dense_and_sparse_maps(
         index.intersects(((Point(0, 0), -1),))
 
 
+def _refresh(index: GroupedSpatialIndex, groups: dict[str, dict[str, Point]]) -> None:
+    ordered = sorted(
+        (key, p, label) for label, points in enumerate(groups.values()) for key, p in points.items()
+    )
+    index.refresh(
+        [key for key, _, _ in ordered],
+        tuple(groups),
+        np.asarray([(p.x, p.y, 7.0) for _, p, _ in ordered]).reshape(-1, 3),
+        np.asarray([label for _, _, label in ordered], dtype=np.int64),
+    )
+
+
 def test_grouped_refresh_reuses_storage_and_handles_birth_death_team_and_sparse_changes() -> None:
     groups = {"a": {"one": Point(1, 1)}, "b": {"two": Point(4, 3)}}
-    index = GroupedSpatialIndex(groups)
+    index = GroupedSpatialIndex()
+    _refresh(index, groups)
     positions, heads = index.positions, index.heads
     queries = np.asarray([(0, 0, 8), (100_000, 0, 1)], dtype=np.float64)
     groups["a"]["one"] = Point(2, 2)
-    index.refresh(groups)
+    _refresh(index, groups)
     assert np.shares_memory(index.positions, positions)
     assert index.heads is heads
     changes = [
@@ -83,7 +97,7 @@ def test_grouped_refresh_reuses_storage_and_handles_birth_death_team_and_sparse_
         {"a": {}, "b": {}},
     ]
     for current in changes:
-        index.refresh(current)
+        _refresh(index, current)
         for allowed in (("a",), ("b",), ("a", "b")):
             expected = []
             for x, y, radius in queries:

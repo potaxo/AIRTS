@@ -197,7 +197,7 @@ def test_rich_industry_fills_factories_and_uses_more_than_twenty_four_builders(
         for job in simulation.live_automations
         if isinstance(job.parameters, ProductionParameters)
         and job.parameters.unit_kind is not EntityKind.BUILDER
-        and job.parameters.continuous
+        and not job.parameters.continuous
     }
     assert opening <= working
     assert peak_sites > 24

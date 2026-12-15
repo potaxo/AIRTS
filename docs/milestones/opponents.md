@@ -41,7 +41,8 @@ budgets and command submission remain unchanged; this does not delay AI reaction
 Pending construction, site claims and economy forecasts are cached only until command submission;
 every submitted command invalidates mutable job queries. Map-lifetime placement terrain retains
 passability, roads/bridges, streets and resource cells. Batched footprint filtering uses that terrain
-and decision-local building/reservation/lane masks; live mobile occupancy, threat, reachability and
+and decision-local building and reservation masks. Producer exit lanes are marked by rectangular
+slices on first use and invalidated by construction. Live mobile occupancy, threat, reachability and
 canonical placement validation still run for admitted candidates. Candidate ordering, logical
 placement budgets, spending and tactical decisions remain unchanged.
 
@@ -92,8 +93,11 @@ recent damage while aging out delayed updates. Existing matching pursuit is not 
 
 Actual route admission uses the shared combat budget and cached destination/range fields;
 issuing a large command does not synchronously compute every member's path. Opportunistic fire
-remains available en route. Cohort member/center and threat-query batches are reused within the
-decision. Field-army membership, objective lookup and planning/update cursors are reconstructible
+remains available en route. Cohort membership, position totals and strength are acquired on demand
+within the decision and refreshed after a cohort merges or recruits. Rescue and field-army planning
+share those summaries and local threat queries. Campaign centers weight each cohort by its live
+member count and exclude cohorts diverted to base defense. Field-army membership, objective lookup
+and planning/update cursors are reconstructible
 runtime data; durable strategic targets, local engagement anchors, phases and retreat timestamps
 remain on the existing saved cohorts. Loading can rebuild organizational identities while retaining
 each unit's mission and actual movement/combat intent. No new authoritative fields are introduced.
@@ -222,7 +226,7 @@ Idle construction capacity can still upgrade. Non-income
 benefits are not evaluated. Existing paid work continues during threats. Synthesizers remain
 supplementary income when safe extraction and cheaper upgrades are unavailable.
 
-Ordinary military production uses fully funded short batches. Eight light/heavy frontliners establish the opening
+AI military production uses fully funded finite batches. Eight light/heavy frontliners establish the opening
 backbone; subsequent production balances resource investment across light tanks, heavy tanks,
 light artillery, tank destroyers and heavy artillery, plus a small scout quota. Desired shares shift
 from cheap units toward heavy armor and artillery as army investment, actual military cash or
@@ -231,18 +235,22 @@ demand. These are composition preferences, not nonexistent armor-damage bonuses.
 units and the prepaid current item of continuous production count toward composition, preventing
 separate factories from all filling the same gap.
 
-With surplus cash, idle factories receive continuous military orders instead of waiting for a
-finite batch to empty and another two-second scheduling opportunity. These have no target-count
-stop condition: each unit pays through ordinary production, not an infinite prepaid commitment.
-Idle sources rank before retuning already-running factories. Rich composition includes twenty
-seconds of standing output, so a group of newly activated factories does not all choose the same
-temporarily missing role. Paid AI loops change kind only at a unit boundary while rich; ordinary
-cash can preempt them with a funded finite specialist order, preserving paid loop progress and
-keeping mixed production possible. Manual pauses remain untouched. Every ordinary economy turn allows at most one immediate reserve/army command
+Each AI factory starts at most one finite batch per tick and waits until existing finite work ends
+before starting another. Surplus military batches cover roughly twenty seconds of that kind's
+production, limited by available cash and thirty units. The first batch of a missing specialist starts
+with one unit. Ordinary military and builder batches stay smaller so scarce cash can cover urgent
+business. The next batch can choose a different unit kind
+immediately. Restored or manual continuous jobs remain valid and retain their existing paid work,
+queue priority and budget controls. AI planning can use the existing finite-priority queue to
+temporarily interrupt a continuous job. Manual pauses remain untouched. Every ordinary economy turn offers one reserve/army command
 before offering production and growth opportunities; ordinary budgets keep growth before production,
 while rich budgets first offer a production command. Remaining opportunities handle clearance,
 repairs and production, then further growth if production is already supplied. Other decisions
-retain normal tactical response budgets. Thus repeated rescue,
+retain normal tactical response budgets. When the tactical allowance is already spent, the army
+pass retains cohort cleanup and skips rescue ranking, rebalancing and strategic reevaluation.
+A complete producer at half health or below, recently hit by the current threat, can trigger one
+additional rescue if the reserve cannot cover it, leaving at least one economy command available.
+No normal campaign work follows a rescue that uses the last tactical command. Thus repeated rescue,
 clearance and repair orders cannot consume every funded macro opportunity. Unused opportunities
 remain available to other work.
 
@@ -272,8 +280,10 @@ The global sector grid is at most twelve cells per axis; each building kind's wi
 four regions with at most sixteen detailed placement candidates each, after filtering known blocked
 footprints and the street lattice. Production queues rotate factories and retain ordinary
 shared validation, routing and collision budgets. Saved cohort phases, objectives, command/retry
-ticks, budget pauses, growth credit and its update tick resume through current-format persistence;
-AI commands are regenerated internally during replay.
+ticks, budget pauses, growth credit and its update tick resume through current-format persistence.
+Finite jobs reuse the existing production parameters and retain their remaining quantity on load.
+AI commands are regenerated with the current policy during replay, so older recordings can diverge
+once the new scheduling or batch choices take effect.
 
 ## Research basis
 

@@ -32,8 +32,9 @@ from airts.systems import economy, opponent_ai
 from airts.systems.opponent_ai import engagement_margin
 from airts.systems.skirmish import owner_status
 from airts.systems.spawning import find_spawn_point
+from airts.world.entities import Projectile
 from airts.world.map import footprint_cells, load_map_data
-from airts.world.opponents import Squad, SquadPhase
+from airts.world.opponents import FieldArmy, Squad, SquadPhase
 from airts.world.units import catalog
 from airts.world.units.catalog import EntityKind
 
@@ -117,6 +118,57 @@ def test_reserve_intercepts_a_small_raid_without_recalling_the_main_force() -> N
     assert memory.squads[0].phase is not SquadPhase.DEFENDING
 
 
+def test_projectile_casualties_flush_ai_squad_members_and_targets() -> None:
+    simulation = opponent_scenario(opening_army(6))
+    units = [f"army_{index:04d}" for index in range(6)]
+    memory = simulation.opponents["ai"]
+    memory.reserve.entity_ids = units[:2]
+    memory.squads = [Squad(units[2:], target_id=units[0])]
+    for key in (units[0], units[3]):
+        point = simulation.entities[key].position
+        simulation.projectiles[key] = Projectile(
+            key, "player_factory", key, "player", EntityKind.SCOUT, point, point, 1000, 1000
+        )
+
+    simulation.advance()
+
+    assert memory.reserve.entity_ids == units[1:2]
+    assert memory.squads[0].entity_ids == [units[2], units[4], units[5]]
+    assert memory.squads[0].target_id is None
+
+
+def test_decision_reuses_squad_metrics_and_rebuilds_them_after_recruitment() -> None:
+    simulation = opponent_scenario(opening_army(4))
+    memory = simulation.opponents["ai"]
+    ids = [f"army_{index:04d}" for index in range(4)]
+    narrow, wide = Squad(ids[:1]), Squad(ids[1:3])
+    memory.squads = [narrow, wide]
+    army = FieldArmy([narrow, wide])
+    memory.field_armies = [army]
+    home = simulation.entities["ai_factory"].position
+    decision = opponent_ai._Decision(
+        simulation, "ai", memory, opponent_ai._DecisionWorld(simulation), home, home
+    )
+    narrow_snapshot = opponent_ai._squad_snapshot(decision, narrow)
+    narrow_center = opponent_ai._squad_center(decision, narrow)
+    assert opponent_ai._squad_center(decision, narrow) is narrow_center
+    narrow_strength = narrow_snapshot.force_strength()
+
+    (view,) = opponent_ai._army_views(decision, [narrow, wide])
+    assert view.snapshots[0] is narrow_snapshot
+    assert view.center == opponent_ai._center(view.units)
+    assert view.force_strength() == pytest.approx(opponent_ai.force_strength(view.units))
+    (remainder,) = opponent_ai._army_views(decision, [wide])
+    assert remainder.center == opponent_ai._squad_center(decision, wide)
+    assert remainder.force_strength() < view.force_strength()
+
+    opponent_ai._assign_squads(decision)
+    assert narrow.entity_ids == ids
+    assert opponent_ai._squad_snapshot(decision, narrow) is not narrow_snapshot
+    assert opponent_ai._squad_center(decision, narrow) != narrow_center
+    assert opponent_ai._squad_snapshot(decision, narrow).force_strength() > narrow_strength
+
+
 def test_main_force_returns_for_a_raid_that_overwhelms_the_reserve() -> None:
     simulation = opponent_scenario(
         tuple((EntityKind.LIGHT_TANK, 25.5 + i, 35.5) for i in range(12)),
@@ -127,6 +179,47 @@ def test_main_force_returns_for_a_raid_that_overwhelms_the_reserve() -> None:
     assert squad.phase is SquadPhase.DEFENDING
     assert squad.target_id is not None and squad.target_id.startswith("enemy_")
     assert all(simulation.entities[key].pursue_target for key in squad.entity_ids)
+
+
+def test_spent_tactical_allowance_skips_planning_but_can_rescue_a_damaged_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    simulation = opponent_scenario(opening_army(12), ((EntityKind.HEAVY_TANK, 64.5, 63.5),))
+    simulation.tick = 20
+    simulation._opponent_command_count = 1
+    memory = simulation.opponents["ai"]
+    memory.squads = [Squad([f"army_{index:04d}" for index in range(12)])]
+    factory = simulation.entities["ai_factory"]
+    threat = simulation.entities["enemy_0000"]
+    decision = opponent_ai._Decision(
+        simulation,
+        "ai",
+        memory,
+        opponent_ai._DecisionWorld(simulation),
+        factory.position,
+        factory.position,
+    )
+    decision.orders = 1
+
+    def unexpected_planning(*args: object) -> None:
+        pytest.fail("spent tactical allowance started ordinary field planning")
+
+    monkeypatch.setattr(opponent_ai, "_organize_field_armies", unexpected_planning)
+    monkeypatch.setattr(opponent_ai, "_drive_field_army", unexpected_planning)
+    opponent_ai._drive_army(decision, threat, order_limit=1)
+    assert decision.orders == 1
+    assert memory.squads[0].phase is SquadPhase.GATHERING
+
+    factory.health = factory.profile.max_health // 2
+    factory.last_attacker_id = threat.entity_id
+    factory.last_attacked_tick = simulation.tick
+    opponent_ai._drive_army(decision, threat, order_limit=1)
+    assert decision.orders == 2
+    assert memory.squads[0].phase is SquadPhase.DEFENDING
+    assert all(
+        simulation.entities[key].attack_target_id == threat.entity_id
+        for key in memory.squads[0].entity_ids
+    )
 
 
 def test_lost_factory_and_income_rebuilds_income_before_unaffordable_factory() -> None:
@@ -1143,7 +1236,9 @@ def test_income_funded_surplus_expansion_replays_without_extra_saved_memory() ->
         > 8
     )
     assert any(
-        isinstance(job.parameters, ProductionParameters) and job.parameters.continuous
+        isinstance(job.parameters, ProductionParameters)
+        and not job.parameters.continuous
+        and 1 <= job.parameters.target_count <= opponent_ai.MAX_PRODUCTION_BATCH
         for job in simulation.automations.values()
     )
     run_replay(capture_replay(simulation))

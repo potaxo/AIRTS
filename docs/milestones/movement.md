@@ -73,25 +73,22 @@ terrain and formation speed adjustments are recomputed each step. One native pre
 feeds the existing collision solver, including passive and recovering bodies. Entity fields remain
 the authoritative movement/intent state, and movement alone submits positions, occupancy and
 completion events. Numeric buffers retain the original centers for same-tick artillery prediction.
-Route lookahead tests up to sixteen waypoints per unit. Large batches reuse packed
-coordinates. Each step checks the current starts, body radii and obstacle snapshot, and submits
-results in unit order. These buffers are derived from entity fields
-after load. Their layout does not change saved routes or replay commands.
+Route lookahead reuses packed windows of up to sixteen waypoints. A batch checks current
+starts, goals, radii and obstacles. Only routes starting or ending in a blocked cell need
+individual endpoint exemptions. Results apply in unit order. Buffers rebuild after load.
 
 Spatial queries share one stable-ID numeric index and reusable nearby-result storage. Compact
 bucket extents use a dense grid (at most 262,144 buckets and bounded by population density);
 widely separated points use sparse buckets. Both retain exact radius inclusion and ID tie rules.
-Coordinates and bounds are packed once per index and rebuilt after movement. Large-world
-visibility uses the same owner-grouped positions as combat, after projectile deaths. The
-combat pass collects formation attacks and recent player input during that same traversal. Combat packs all
-owners once into a bounded grouped grid and filters hostile groups inside the numeric batch,
+Movement and combat use one list in ID order per tick. Projectile casualties leave the list
+before combat packs the surviving centers, sight radii and owner labels. Combat and visibility
+share those rows. Combat filters hostile groups in the numeric batch,
 retaining global distance/ID ordering without Python merging. Sparse grouped extents use the
 existing per-group sparse queries. Exact existence-only batches stop at the first radius match;
 large independent dense batches share the bounded workers described by [performance](performance.md).
-The combat grouped index persists between steps: canonical membership/owner rows refresh on
-membership changes, position/link storage grows geometrically, and small bucket-aligned margins
-reuse grid storage within the existing density/cell cap. Movement, births, deaths, owner changes,
-and dense/sparse transitions refresh before queries; readers finish before reuse. No index is
+The grouped index reuses position and link storage and keeps small bucket-aligned margins within
+the density and cell limits. Every query pass refreshes positions, membership and ownership,
+including dense/sparse transitions. Readers finish before reuse. No index is
 constructed if all eligible weapons already have in-range locks. Cooling locked weapons still
 update target validity, pursuit and locomotion, but skip the firing allocation/sort until ready.
 New-target acquisition and out-of-range explicit pursuit remain active during cooldown.
@@ -114,10 +111,11 @@ by destinations and building obstacles. Fields retain an indexed-heap frontier a
 the requested start is settled. Connectivity validation avoids materializing unused paths.
 When terrain or a building blocks a stalled unit's current step, recovery reuses a resident field
 for its goal. Explicit strict formations may also retry a stalled step while reforming.
-A cold, single-unit repair uses A* with a Manhattan lower bound and the same weighted route and
-predecessor tie rules. The temporary search stays out of the shared field cache.
-When that search finds no route, exact connected regions remain cached for the same obstacle
-snapshot. Later recovery attempts can reject disconnected routes before building another field.
+Before replanning, exact component labels reject disconnected endpoints for the current
+obstacle snapshot. Each cold repair uses private A* scratch with the same weighted costs and
+predecessor ties. The simulation admits requests in body order, updates resident fields itself,
+and submits results in that same order after independent searches finish. Cold searches do
+not evict shared fields. A failed request leaves the existing route in place.
 Placing or removing a building preserves fields whose explored cells and frontiers are
 clear of the changed footprint and its four-neighbor boundary. The next search uses the
 new obstacle mask. Full world restoration clears derived navigation state. Reuse can
@@ -125,6 +123,9 @@ advance a waiting group earlier and change subsequent combat. Existing saved rou
 intent remain authoritative, with updated [replay tags](persistence.md#supported-formats).
 Gathering caches complete expanding disks, connected reachability and clearance; eviction must
 not lose established valid stations. Cache limits bound targets, candidate slots and region references.
+The lattice scan filters reachability and clearance in one numeric pass before materializing points.
+Station matching sorts each axis once and partitions numeric index ranges in place. Spatial
+halves, previous stations and stable ID ties determine the assignment.
 An unreachable firing ring remains queued in `WAITING`, with one failure diagnostic until its
 target/obstacles change or the order is replaced; eviction/load must not preserve a stale failure.
 Combat groups pursuers by target and weapon range for batch connectivity against the same exact
@@ -170,7 +171,9 @@ cell crossings. The mobile ID set and immutable profile rows are reused while me
 Dense collision batches prepare bounded neighbor rows from original positions in the shared numeric
 pool. Contact prediction and final certification reuse distances and normals in the original ID
 order. Small batches, overfull rows and queries wider than the cached range use the spatial buckets
-directly. The solver still applies contact corrections and certifies motion in one order.
+directly. Contact corrections and motion certification retain one order. Only a speed-limited
+step whose full swept disc cannot reach a map edge can omit map-edge planes. Joint recovery
+keeps those planes because it computes a direction before scaling it to the speed limit.
 Obstacle snapshots are shared by identity in batched lookahead; only embedded endpoint exceptions
 need a distinct mask, avoiding whole-building-set comparisons per routed unit.
 
@@ -269,8 +272,9 @@ gameplay contracts or hardware-performance evidence for AIRTS.
   route to its own reachable station. An ordinary replacement or Stop/Hold clears every pending order kind.
 - In the current combat pass, route admission rotates with the tick and firing uses stable entity
   order. Same-target/range firing rings are shared only within that pass. Projectile impacts remove
-  casualties immediately in projectile-ID order; references, affected defense stations and builder
-  queue restarts are coordinated before the phase ends. Direct removal completes before returning.
+  casualties immediately in projectile-ID order; references, opponent squad membership, affected
+  defense stations and builder queue restarts are coordinated before the phase ends.
+  Direct removal completes before returning.
   No partial removal batch enters a save. Dead attack-memory references are cleared as well.
 - Firing-ring generation filters terrain, the target footprint and exact radial boundaries in a
   compiled batch, retaining row-major candidate order and the existing interaction-point fallback.
@@ -416,8 +420,9 @@ Enrollment filters healthy units first, snapshots completed
 owned repair sources once, and selects by source priority, straight-line center distance and ID.
 Service areas and static connectivity are reused across the command; unreachable sources are
 skipped. Enrollment constructs no complete movement paths. Actual travel and free service slots
-are resolved later within the existing per-controller/global route allowances. A full facility can
-wait or trigger reselection. Reselection compares reachable route costs within a priority tier,
+are resolved later within the existing per-controller/global route allowances. Travel first checks
+that a slot is free, then tries the shared route endpoint and checks alternatives in distance order
+only as needed. A full facility can wait or trigger reselection. Reselection compares reachable route costs within a priority tier,
 pruning candidates with a conservative road-cost lower bound; it never routes lower-priority
 factories after a usable hub is found. An already selected source uses direct ID lookup.
 Patrol/defense assignments can opt

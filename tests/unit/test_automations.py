@@ -14,11 +14,38 @@ from airts.contracts.automations import (
     AutomationTransitionError,
     PatrolParameters,
     ProductionParameters,
+    assign_formation_slots,
     build_patrol_waypoints,
 )
 from airts.contracts.spatial import Point, PointTarget, PolygonRegion
 from airts.world.map import GameMap
 from airts.world.units.catalog import EntityKind
+
+
+def test_formation_slot_partition_preserves_claims_and_stable_ties() -> None:
+    center = Point(0, 0)
+    positions = {
+        "bravo": center,
+        "delta": Point(-8, 2),
+        "late": Point(30, 30),
+        "alpha": center,
+        "echo": Point(8, 0),
+    }
+    slots = (center, Point(-3, 2), Point(9, 9), Point(3, 1), Point(-3, -2))
+    previous = {"late": Point(9, 9)}
+    expected = {
+        "late": Point(9, 9),
+        "alpha": center,
+        "delta": Point(-3, -2),
+        "bravo": Point(-3, 2),
+        "echo": Point(3, 1),
+    }
+    assigned = assign_formation_slots(positions, slots, center, previous)
+    assert tuple(assigned.items()) == tuple(expected.items())
+    assert (
+        assign_formation_slots(dict(reversed(positions.items())), slots[::-1], center, previous)
+        == assigned
+    )
 
 
 def _automation() -> Automation:

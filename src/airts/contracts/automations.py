@@ -11,6 +11,8 @@ from functools import lru_cache
 from itertools import accumulate, pairwise
 from math import sqrt
 
+import numpy as np
+
 from airts.contracts.spatial import (
     HalfPlane,
     Point,
@@ -21,6 +23,7 @@ from airts.contracts.spatial import (
     SpatialTarget,
     target_to_dict,
 )
+from airts.world._numeric import FloatArray, IntArray, compile_numeric, point_coordinates
 from airts.world.map import GameMap
 from airts.world.units.catalog import EntityKind
 
@@ -667,6 +670,50 @@ def line_formation_points(
     return tuple(result)
 
 
+@compile_numeric
+def _match_halves(slots: FloatArray, order: IntArray) -> None:
+    """Partition both populations in place, preserving the order on each axis.
+
+    Rows 0/1 are unit indices by x/y and rows 2/3 are slot indices by x/y.
+    At each split the selected axis is already sorted. Partition only the other
+    axis, keeping the same left/right membership in both rows.
+    """
+    count = len(slots)
+    left = np.empty(count, dtype=np.bool_)
+    scratch = np.empty(count, dtype=np.int64)
+    pending = [(0, count)]
+    while pending:
+        lo, hi = pending.pop()
+        if hi - lo < 2:
+            continue
+        mid = (lo + hi) // 2
+        span_x = slots[order[2, hi - 1], 0] - slots[order[2, lo], 0]
+        span_y = slots[order[3, hi - 1], 1] - slots[order[3, lo], 1]
+        axis = 0 if span_x >= span_y else 1
+        for base in (0, 2):
+            primary = order[base + axis]
+            other = order[base + 1 - axis]
+            for i in range(lo, hi):
+                left[primary[i]] = i < mid
+            first, second = lo, mid
+            for i in range(lo, hi):
+                item = other[i]
+                if left[item]:
+                    scratch[first] = item
+                    first += 1
+                else:
+                    scratch[second] = item
+                    second += 1
+            for i in range(lo, hi):
+                other[i] = scratch[i]
+        pending.append((mid, hi))
+        pending.append((lo, mid))
+
+
+def warm_formation_matching() -> None:
+    _match_halves(np.empty((0, 2)), np.empty((4, 0), dtype=np.int64))
+
+
 def assign_formation_slots(
     positions: Mapping[str, Point],
     slots: tuple[Point, ...],
@@ -674,16 +721,17 @@ def assign_formation_slots(
     previous: Mapping[str, Point] | None = None,
 ) -> dict[str, Point]:
     """Retain stations, then recursively match nearby spatial halves."""
-    if len(positions) != len(slots) or len(set(slots)) != len(slots):
-        raise ValueError("formation requires one unique slot per unit")
     free = set(slots)
+    if len(positions) != len(slots) or len(free) != len(slots):
+        raise ValueError("formation requires one unique slot per unit")
     assigned: dict[str, Point] = {}
-    for entity_id in sorted(positions):
-        point = (previous or {}).get(entity_id)
-        if point in free:
-            assert point is not None
-            assigned[entity_id] = point
-            free.remove(point)
+    if previous:
+        for entity_id in sorted(positions):
+            point = previous.get(entity_id)
+            if point in free:
+                assert point is not None
+                assigned[entity_id] = point
+                free.remove(point)
     if center in free:
         nearest = min(
             (key for key in positions if key not in assigned),
@@ -692,25 +740,22 @@ def assign_formation_slots(
         assigned[nearest] = center
         free.remove(center)
 
-    def match(ids: list[str], points: list[Point]) -> None:
-        if not ids:
-            return
-        if len(ids) == 1:
-            assigned[ids[0]] = points[0]
-            return
-        span_x = max(p.x for p in points) - min(p.x for p in points)
-        span_y = max(p.y for p in points) - min(p.y for p in points)
-
-        def rank(point: Point) -> tuple[float, float]:
-            return (point.x, point.y) if span_x >= span_y else (point.y, point.x)
-
-        ids.sort(key=lambda key: (rank(positions[key]), key))
-        points.sort(key=rank)
-        middle = len(ids) // 2
-        match(ids[:middle], points[:middle])
-        match(ids[middle:], points[middle:])
-
-    match([key for key in positions if key not in assigned], list(free))
+    # Stable coordinate sorts use ID order to resolve coincident unit origins.
+    ids = sorted(key for key in positions if key not in assigned)
+    if len(ids) == 1:
+        assigned[ids[0]] = free.pop()
+    elif ids:
+        points = list(free)
+        origins = point_coordinates([positions[key] for key in ids])
+        targets = point_coordinates(points)
+        order = np.empty((4, len(ids)), dtype=np.int64)
+        for row, coordinates in ((0, origins), (2, targets)):
+            x, y = coordinates.T
+            order[row] = np.lexsort((y, x))
+            order[row + 1] = np.lexsort((x, y))
+        _match_halves(targets, order)
+        for unit, slot in zip(order[0].tolist(), order[2].tolist(), strict=True):
+            assigned[ids[unit]] = points[slot]
     return assigned
 
 

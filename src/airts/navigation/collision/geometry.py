@@ -68,14 +68,20 @@ def _static_planes(
     step: float,
     obstacles: BoolArray,
     planes: FloatArray,
+    speed_limited: bool = False,
 ) -> int:
     height, width = obstacles.shape
-    planes[0] = (1.0, 0.0, min(0.0, radius - x))
-    planes[1] = (-1.0, 0.0, min(0.0, x + radius - width))
-    planes[2] = (0.0, 1.0, min(0.0, radius - y))
-    planes[3] = (0.0, -1.0, min(0.0, y + radius - height))
-    count = 4
     extent = step + radius
+    count = 0
+    # A speed-bounded displacement cannot reach any farther map edge.
+    # Joint recovery also uses these planes before scaling, so keeps all four.
+    # Include a margin larger than sqrt of the step solver's discriminant tolerance.
+    if not speed_limited or min(x, y, width - x, height - y) <= extent + 1e-4:
+        planes[0] = (1.0, 0.0, min(0.0, radius - x))
+        planes[1] = (-1.0, 0.0, min(0.0, x + radius - width))
+        planes[2] = (0.0, 1.0, min(0.0, radius - y))
+        planes[3] = (0.0, -1.0, min(0.0, y + radius - height))
+        count = 4
     for oy in range(max(0, floor(y - extent)), min(height - 1, floor(y + extent)) + 1):
         for ox in range(max(0, floor(x - extent)), min(width - 1, floor(x + extent)) + 1):
             if not obstacles[oy, ox]:

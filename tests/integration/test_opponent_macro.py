@@ -143,6 +143,40 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     assert opponent_ai._economy_forecast(decision) != before
 
 
+def test_rich_ai_caps_funded_batches_and_keeps_unfinished_factory_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kind = EntityKind.LIGHT_TANK
+    monkeypatch.setitem(catalog._ENTITY_PROFILES, kind, replace(kind.profile, production_ticks=1))
+    monkeypatch.setattr(opponent_ai, "_composition_goal", lambda *args, **kwargs: kind)
+    simulation = developed_base(battle=True)
+    home = Point(154, 120)
+    memory = simulation.opponents["ai"]
+    for entity in list(simulation.entities.values()):
+        if entity.kind.production_kinds and entity.entity_id not in {"factory_0", "human_factory"}:
+            simulation.remove_entity(entity.entity_id)
+    world = opponent_ai._DecisionWorld(simulation)
+    decision = opponent_ai._Decision(simulation, "ai", memory, world, home, home)
+    cash = simulation.resources["ai"]
+
+    opponent_ai._plan_production(decision, threatened=False)
+    (batch,) = simulation.production_queue("factory_0")
+    assert isinstance(batch.parameters, ProductionParameters)
+    assert not batch.parameters.continuous
+    assert batch.parameters.target_count == opponent_ai.MAX_PRODUCTION_BATCH
+    assert (
+        opponent_ai._production_demand(decision)[1]
+        == batch.parameters.target_count * kind.profile.production_cost
+    )
+    assert opponent_ai._available_cash(decision) < cash
+
+    opponent_ai._plan_production(decision, threatened=True)
+    next_decision = opponent_ai._Decision(simulation, "ai", memory, world, home, home)
+    opponent_ai._plan_production(next_decision, threatened=True)
+    assert next_decision.orders == 0
+    assert simulation.production_queue("factory_0") == (batch,)
+
+
 def test_economic_production_uses_kind_counts_without_constructing_tactical_sensors() -> None:
     simulation = developed_base()
     assert simulation.execute(

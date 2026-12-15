@@ -50,12 +50,10 @@ def append_target_order(
 
 
 def drive_order_queues(simulation: Simulation) -> None:
-    waiting = formations.waiting_members(simulation)
     pending = sorted(
         key
         for key, entity in simulation.entities.items()
         if entity.order_queue
-        and key not in waiting
         and not entity.path
         and not entity.pursue_target
         and entity.repair_target_id is None
@@ -64,6 +62,11 @@ def drive_order_queues(simulation: Simulation) -> None:
     )
     if not pending:
         return
+    waiting = formations.waiting_members(simulation)
+    if waiting:
+        pending = [key for key in pending if key not in waiting]
+        if not pending:
+            return
     offset = simulation.tick % len(pending)
     allowance = simulation._routes.automation_allowance(
         simulation.GATHERING_PATH_BUDGET, search_limit=QUEUED_SEARCH_CELL_BUDGET

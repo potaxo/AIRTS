@@ -277,7 +277,7 @@ def advance_positions(
             )
         ):
             vx, vy = (vx - vy) * 0.707106781, (vx + vy) * 0.707106781
-        count = _static_planes(x, y, radii[key], speeds[key], obstacles, planes)
+        count = _static_planes(x, y, radii[key], speeds[key], obstacles, planes, speed_limited=True)
         mx, my, feasible = _solve_step(vx, vy, speeds[key], planes, count)
         if feasible and recovery_modes[regions[key]] == 1 and not geometric_leaders[key]:
             # Followers may use an already free return corridor. A return that
@@ -491,6 +491,7 @@ def advance_positions(
                         speeds[member],
                         obstacles,
                         planes,
+                        speed_limited=True,
                     )
                     limit = speeds[member] if active[member] else speeds[member] * 0.5
                     mx, my, feasible = _solve_step(vx, vy, limit, planes, count)
@@ -515,6 +516,7 @@ def advance_positions(
                             speeds[member],
                             obstacles,
                             planes,
+                            speed_limited=True,
                         )
                         limit = speeds[member] if active[member] else speeds[member] * 0.5
                         mx, my, feasible = _solve_step(
@@ -641,7 +643,7 @@ def advance_positions(
                 pressure[key] = True
             continue  # Earlier certificates already kept clear of this resting body.
         limit = speeds[key] if active[key] else speeds[key] * 0.5
-        count = _static_planes(x, y, radii[key], speeds[key], obstacles, planes)
+        count = _static_planes(x, y, radii[key], speeds[key], obstacles, planes, speed_limited=True)
         if release > 1e-12:
             # Retain certified recovery work while refining travel intent. A
             # passive body cannot immediately undo the component's release.

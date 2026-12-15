@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from math import ceil, floor, inf
 from typing import TYPE_CHECKING
 
@@ -113,8 +113,9 @@ def select_repair_destinations(
     return result
 
 
-def service_points(simulation: Simulation, entity: Entity, building: Entity) -> tuple[Point, ...]:
-    """Free in-range cells and transient travel destinations form repair capacity."""
+def _slot_available(simulation: Simulation, entity: Entity) -> Callable[[Point], bool]:
+    """Check transient reservations and live bodies only for requested slots."""
+    own_radius = collision_radius(entity.kind)
     reserved = [
         (other.move_target, collision_radius(other.kind))
         for automation in simulation.live_automations
@@ -126,15 +127,18 @@ def service_points(simulation: Simulation, entity: Entity, building: Entity) -> 
         and other.move_target is not None
         and simulation.assignments.get(key) == automation.automation_id
     ]
-    points = tuple(
-        point
-        for point in service_area(simulation, building)
-        if repair_position_clear(simulation, entity, point)
-        and all(
-            point.distance_to(target) >= collision_radius(entity.kind) + radius
-            for target, radius in reserved
+
+    def available(point: Point) -> bool:
+        return repair_position_clear(simulation, entity, point) and all(
+            point.distance_to(target) >= own_radius + radius for target, radius in reserved
         )
-    )
+
+    return available
+
+
+def service_points(simulation: Simulation, entity: Entity, building: Entity) -> tuple[Point, ...]:
+    """Current and available service positions in deterministic order."""
+    points = tuple(filter(_slot_available(simulation, entity), service_area(simulation, building)))
     if in_service_range(simulation, entity, building) and repair_position_clear(
         simulation, entity, entity.position
     ):
@@ -149,17 +153,22 @@ def service_route(
         simulation, entity, entity.position
     ):
         return entity.position, PathResult((simulation.game_map.cell_for(entity.position),), (), 0)
-    free = service_points(simulation, entity, building)
-    if not free:
+    area = service_area(simulation, building)
+    # Search the same static service area for every traveler. Do not certify
+    # hundreds of unrelated cells once the preferred approach is available.
+    available = _slot_available(simulation, entity)
+    first = next((i for i, point in enumerate(area) if available(point)), None)
+    if first is None:
         raise PathfindingError("NO_REPAIR_SPACE")
     goal, path = simulation._routes.shared_path_to_any(
-        entity.position, service_area(simulation, building), simulation._building_cells()
+        entity.position, area, simulation._building_cells()
     )
-    if goal in free:
+    if goal == area[first] or available(goal):
         return goal, path
-    # These short certified segments stay local to the service area; their goals do
-    # not create one full-map navigation field per reserved slot.
-    for point in sorted(free, key=lambda point: (point.distance_to(goal), point.y, point.x)):
+    ordered = sorted(area[first:], key=lambda point: (point.distance_to(goal), point.y, point.x))
+    for point in ordered:
+        if point == goal or (point != area[first] and not available(point)):
+            continue
         extension = simulation._routes.segment_path(
             goal, point, simulation._building_cells(), maximum_cost=inf
         )

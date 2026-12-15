@@ -174,24 +174,20 @@ def drive_builders(simulation: Simulation) -> None:
 
 
 def drive_hubs(simulation: Simulation) -> None:
-    hubs = [
-        entity
-        for entity in simulation.entities.values()
-        if entity.kind is EntityKind.REPAIR_HUB and entity.is_complete
-    ]
+    hub_kind = EntityKind.REPAIR_HUB
+    hubs = [e for e in simulation.entities.values() if e.kind is hub_kind and e.is_complete]
     if not hubs:
         return
-    reclaiming = {
-        entity.reclaim_target_id
-        for entity in simulation.entities.values()
-        if entity.reclaim_target_id is not None
-    }
-    wounded = {
-        key: entity.selection_position
-        for key, entity in simulation.entities.items()
-        if (not entity.is_complete or entity.health < entity.kind.profile.max_health)
-        and key not in reclaiming
-    }
+    reclaiming: set[str] = set()
+    wounded: dict[str, Point] = {}
+    max_health = {kind: kind.profile.max_health for kind in EntityKind}
+    for entity in simulation.entities.values():
+        if entity.reclaim_target_id is not None:
+            reclaiming.add(entity.reclaim_target_id)
+        if entity.construction_progress is not None or entity.health < max_health[entity.kind]:
+            wounded[entity.entity_id] = entity.selection_position
+    for key in reclaiming:
+        wounded.pop(key, None)
     index = SpatialIndex(wounded)
     rates = {}
     for automation in simulation.live_automations:
