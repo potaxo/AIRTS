@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from tests.integration.recovery_checks import RecoveryChecks
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -11,7 +12,6 @@ from airts.contracts.commands import HoldPositionCommand, MoveCommand
 from airts.contracts.spatial import Point
 from airts.simulation import Simulation
 from airts.world.entities import UnitState
-from airts.world.map import load_map_data
 
 
 def test_heavy_traffic_moves_a_light_holder_more_than_light_traffic_moves_a_heavy_holder(
@@ -20,18 +20,14 @@ def test_heavy_traffic_moves_a_light_holder_more_than_light_traffic_moves_a_heav
     displacements = []
     for mover, holder in (("heavy_tank", "scout"), ("scout", "heavy_tank")):
         simulation = Simulation(
-            load_map_data(
-                {
-                    "id": "mass-contact",
-                    "name": "Mass contact",
-                    "width": 16,
-                    "height": 12,
-                    "terrain": {"default": "grass"},
-                    "entities": [
-                        {"id": "mover", "kind": mover, "position": [5.25, 5.0]},
-                        {"id": "holder", "kind": holder, "position": [6.0, 5.0]},
-                    ],
-                }
+            scenario_map(
+                "mass-contact",
+                "Mass contact",
+                (16, 12),
+                [
+                    placement("mover", mover, 5.25, 5.0),
+                    placement("holder", holder, 6.0, 5.0),
+                ],
             )
         )
         anchor = Point(6.0, 5.0)

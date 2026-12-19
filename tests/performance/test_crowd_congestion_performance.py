@@ -7,6 +7,7 @@ from time import perf_counter
 
 import pygame
 import pytest
+from tests.army_scenarios import crowd_simulation
 from tests.performance.frame_pacing import RealFpsProbe, assert_real_fps
 
 from airts.contracts.automations import (
@@ -42,66 +43,6 @@ BRIDGE_EAST_BANK_X = 63.5
 DYNAMIC_DEFENSE_DISPLAY_SIZE = (1_920, 1_080)
 DYNAMIC_DEFENSE_FRAME_COUNT = 100
 DYNAMIC_DEFENSE_TARGET_FPS = 100
-
-
-def _crowd_simulation(
-    unit_count: int,
-    *,
-    enemy_position: Point | None = None,
-    bridge: bool = False,
-) -> tuple[Simulation, tuple[str, ...]]:
-    if bridge:
-        columns = 20
-        start_x = 8.5
-        start_y = 30.5
-        map_width = 120
-        map_height = 80
-        terrain_rectangles = [[58, 0, 5, 35, "water"], [58, 44, 5, 36, "water"]]
-    else:
-        columns = 40
-        start_x = 2.5
-        start_y = 2.5
-        map_width = 80
-        map_height = 60
-        terrain_rectangles = []
-    entity_ids = tuple(f"scout_{index:04d}" for index in range(unit_count))
-    entities: list[dict[str, object]] = [
-        {
-            "id": entity_id,
-            "kind": "scout",
-            "owner": "player",
-            "position": [start_x + index % columns, start_y + index // columns],
-        }
-        for index, entity_id in enumerate(entity_ids)
-    ]
-    if enemy_position is not None:
-        entities.append(
-            {
-                "id": "focus_target",
-                "kind": "scout",
-                "owner": "enemy",
-                "position": [enemy_position.x, enemy_position.y],
-            }
-        )
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": f"crowd_congestion_{unit_count}",
-                "name": "Crowd Congestion Performance",
-                "width": map_width,
-                "height": map_height,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": terrain_rectangles,
-                },
-                "entities": entities,
-            }
-        ),
-        random_seed=73,
-    )
-    if enemy_position is not None:
-        simulation.entities["focus_target"].health = 1_000_000
-    return simulation, entity_ids
 
 
 @pytest.mark.usefixtures("dense_production")
@@ -240,7 +181,7 @@ def _minimum_unit_separation(
 
 
 def test_focus_attackers_hold_at_weapon_range_instead_of_converging_on_adjacency() -> None:
-    simulation, entity_ids = _crowd_simulation(64, enemy_position=Point(46.5, 5.5))
+    simulation, entity_ids = crowd_simulation(64, enemy_position=Point(46.5, 5.5))
     result = simulation.execute(AttackCommand(entity_ids, "focus_target"))
 
     simulation.advance(60)
@@ -259,7 +200,7 @@ def test_focus_attackers_hold_at_weapon_range_instead_of_converging_on_adjacency
 
 
 def test_tiny_defend_area_allocates_distinct_physical_stations() -> None:
-    simulation, entity_ids = _crowd_simulation(128)
+    simulation, entity_ids = crowd_simulation(128)
     target = rectangle_region(Point(60, 28), Point(62, 30))
     result = simulation.execute(CreateDefendCommand(entity_ids, target))
 
@@ -282,7 +223,7 @@ def test_tiny_defend_area_allocates_distinct_physical_stations() -> None:
 def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
     point_loop: bool,
 ) -> None:
-    simulation, entity_ids = _crowd_simulation(128)
+    simulation, entity_ids = crowd_simulation(128)
     box = rectangle_region(Point(60, 28), Point(62, 30))
     target = PointTarget(Point(60, 28)) if point_loop else box
     result = simulation.execute(CreatePatrolCommand(entity_ids, target))
@@ -346,7 +287,7 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
 
 
 def test_crowded_waypoint_lookahead_preserves_the_bridge_turn() -> None:
-    simulation, entity_ids = _crowd_simulation(8, bridge=True)
+    simulation, entity_ids = crowd_simulation(8, bridge=True)
     mover = simulation.entities[entity_ids[0]]
     allowed_conflicts = frozenset(entity_ids)
     mover_position = Point(57.5, 28.5)
@@ -429,7 +370,7 @@ def test_large_scout_move_flows_past_a_yielding_friendly_heavy_without_jitter() 
 def test_large_tiny_defend_formation_settles_with_clearance_and_realtime_ticks(
     check_timing: bool,
 ) -> None:
-    simulation, entity_ids = _crowd_simulation(LARGE_FORMATION_UNIT_COUNT)
+    simulation, entity_ids = crowd_simulation(LARGE_FORMATION_UNIT_COUNT)
     target = rectangle_region(Point(65, 28), Point(67, 30))
     result = simulation.execute(CreateDefendCommand(entity_ids, target))
     assert result.accepted
@@ -495,7 +436,7 @@ def test_large_tiny_defend_formation_settles_with_clearance_and_realtime_ticks(
 
 
 def test_large_bridge_queue_fully_crosses_without_deep_overlap() -> None:
-    simulation, entity_ids = _crowd_simulation(BRIDGE_UNIT_COUNT, bridge=True)
+    simulation, entity_ids = crowd_simulation(BRIDGE_UNIT_COUNT, bridge=True)
     target = rectangle_region(Point(100, 38), Point(102, 40))
     result = simulation.execute(CreateDefendCommand(entity_ids, target))
     assert result.accepted
@@ -535,7 +476,7 @@ def test_thousand_entity_focus_attack_holds_range_and_fits_realtime_budget(
     queued: bool,
     check_timing: bool,
 ) -> None:
-    simulation, entity_ids = _crowd_simulation(999, enemy_position=Point(70.5, 30.5))
+    simulation, entity_ids = crowd_simulation(999, enemy_position=Point(70.5, 30.5))
     starts = {key: simulation.entities[key].position for key in entity_ids}
     assert simulation.execute(AttackCommand(entity_ids, "focus_target", queued=queued)).accepted
     startup_times = []
@@ -583,7 +524,7 @@ def test_thousand_entity_focus_attack_holds_range_and_fits_realtime_budget(
 def test_thousand_entity_strict_attack_keeps_layout_with_bounded_shared_routes(
     queued: bool, check_timing: bool
 ) -> None:
-    simulation, ids = _crowd_simulation(999, enemy_position=Point(70.5, 30.5))
+    simulation, ids = crowd_simulation(999, enemy_position=Point(70.5, 30.5))
     starts = {key: simulation.entities[key].position for key in ids}
     assert simulation.execute(SetFormationCommand(ids, True)).accepted
     assert simulation.execute(AttackCommand(ids, "focus_target", queued=queued)).accepted

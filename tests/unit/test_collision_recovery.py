@@ -40,6 +40,24 @@ def test_speed_limited_motion_still_stops_at_each_map_edge(axis: int, side: floa
     np.testing.assert_allclose(updated, expected, rtol=0, atol=1e-10)
 
 
+def test_dense_contact_rows_include_boundary_and_coincident_pairs_after_reuse() -> None:
+    n = DENSE_QUERY_MIN_ROWS
+    points = np.full((n + 1, 2), 8.0)
+    points[:4] = [(0, 0), (0, 0), (1, 0), (np.nextafter(1.0, 2.0), 0)]
+    obstacles = np.zeros((10, 10), dtype=np.bool_)
+    workspace = ContactNeighborWorkspace()
+    for size in (n, n + 1, n):
+        rows = workspace.prepare(points[:size], np.full(size, 0.25), np.full(size, 0.25), obstacles)
+        assert rows is not None
+        assert rows.counts[0] == 3
+        np.testing.assert_array_equal(rows.ids[0, :3], [0, 1, 2])
+        np.testing.assert_array_equal(rows.geometry[0, 2], [1, -1, 0, 1])
+        normal = rows.geometry[0, 1, 1:3]
+        assert np.linalg.norm(normal) == pytest.approx(1)
+        np.testing.assert_array_equal(normal, -rows.geometry[1, 0, 1:3])
+        assert rows.geometry[0, 1, 3] == 0
+
+
 def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None:
     count = DENSE_QUERY_MIN_ROWS
     ids = np.arange(count, dtype=np.int64)
@@ -80,6 +98,44 @@ def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None
 
     for expected, actual in zip(advance(None), advance(cached), strict=True):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_return_request_finds_conflict_across_unticketed_goals_and_skips_distant_regions() -> None:
+    # Separate all current bodies so only destination queries contribute work.
+    ids = np.arange(8, dtype=np.int64)
+    positions = np.column_stack((2.0 + 2 * ids, np.full(8, 8.0)))
+    goals = positions.copy()
+    goals[:, 1] = 3.0
+    goals[:, 0] = [5.0, 5.7, 6.4, 6.8, 12.0, 12.7, 13.4, 13.8]
+    requesting = ids == 0
+    targets = positions.copy()
+    targets[requesting] = goals[requesting]
+    flags = np.zeros(8, dtype=np.bool_)
+    work = np.zeros(4, dtype=np.int64)
+
+    result, _, checks = advance_positions(
+        positions,
+        targets,
+        goals,
+        np.full(8, 0.3),
+        np.full(8, 0.3),
+        np.ones(8),
+        ids,
+        flags,
+        ~flags,
+        np.zeros((20, 20), dtype=np.bool_),
+        0,
+        work=work,
+        recovering=requesting,
+        recovery_ticks=np.where(requesting, 10, -1).astype(np.int64),
+        recovery_released=flags,
+        recovery_targets=goals,
+        recovery_tolerances=np.full(8, 0.05),
+        recovery_status=np.zeros(8, dtype=np.int64),
+    )
+    np.testing.assert_array_equal(result, positions)
+    assert work[3] == 1  # The overlap at the far end blocks the whole first region.
+    assert 0 < checks <= 6  # Three local edges, at most once from each endpoint.
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict-with-outsider"])

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.commands import (
     CreateConstructionCommand,
@@ -21,29 +22,19 @@ from airts.presentation.palette import RECLAIM_COLOR, REPAIR_COLOR, WORK_BEAM_WI
 from airts.presentation.rendering import reclaim_links
 from airts.presentation.visuals.catalog import APPEARANCES
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 def feedback_scene() -> AirtsApp:
-    game_map = load_map_data(
-        {
-            "id": "feedback",
-            "name": "Feedback",
-            "width": 64,
-            "height": 64,
-            "terrain": {"default": "grass"},
-            "entities": [
-                {"id": "builder", "kind": "builder", "position": [2.5, 2.5]},
-                {
-                    "id": "enemy_builder",
-                    "kind": "builder",
-                    "owner": "enemy",
-                    "position": [20.5, 2.5],
-                },
-                {"id": "enemy_factory", "kind": "factory", "owner": "enemy", "position": [16, 16]},
-            ],
-        }
+    game_map = scenario_map(
+        "feedback",
+        "Feedback",
+        (64, 64),
+        [
+            placement("builder", "builder", 2.5, 2.5),
+            placement("enemy_builder", "builder", 20.5, 2.5, owner="enemy"),
+            placement("enemy_factory", "factory", 16, 16, owner="enemy"),
+        ],
     )
     simulation = Simulation(replace(game_map, resource_sites=(Point(2, 18),)))
     for owner, builder, point in [
@@ -106,21 +97,17 @@ def test_gpu_selection_preview_remains_visible_when_pointer_enters_command_bar()
 
 def test_gpu_packs_thick_builder_and_hub_work_beams_without_changing_state() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "work_beams",
-                "name": "Work beams",
-                "width": 64,
-                "height": 64,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "builder", "kind": "builder", "position": [2.5, 4.5]},
-                    {"id": "repairer", "kind": "builder", "position": [16.5, 5.5]},
-                    {"id": "factory", "kind": "factory", "position": [10, 4]},
-                    {"id": "hub", "kind": "repair_hub", "position": [20, 4]},
-                    {"id": "tank", "kind": "light_tank", "position": [18.5, 5.5]},
-                ],
-            }
+        scenario_map(
+            "work_beams",
+            "Work beams",
+            (64, 64),
+            [
+                placement("builder", "builder", 2.5, 4.5),
+                placement("repairer", "builder", 16.5, 5.5),
+                placement("factory", "factory", 10, 4),
+                placement("hub", "repair_hub", 20, 4),
+                placement("tank", "light_tank", 18.5, 5.5),
+            ],
         )
     )
     simulation.entities["tank"].health = 20

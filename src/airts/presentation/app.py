@@ -2051,7 +2051,22 @@ class AirtsApp:
             pygame.mouse.get_pos() if self.drag_start is not None else None,
         )
         if self._software_cache_pending:
-            self._software_frame_surface = screen.copy()
+            cached = self._software_frame_surface
+            # Reuse the backing memory for opaque, same-format framebuffers.
+            # Alpha and color-key blits would blend with stale pixels.
+            if (
+                cached is not None
+                and cached.get_size() == screen.get_size()
+                and cached.get_bitsize() == screen.get_bitsize() > 8
+                and cached.get_masks() == screen.get_masks()
+                and screen.get_alpha() is cached.get_alpha() is None
+                and screen.get_colorkey() is cached.get_colorkey() is None
+                and not screen.get_masks()[3]
+            ):
+                cached.set_clip(None)
+                cached.blit(screen, (0, 0))
+            else:
+                self._software_frame_surface = screen.copy()
             self._software_cache_pending = False
             if draw_key == self._software_draw_key:
                 return
@@ -2086,9 +2101,29 @@ class AirtsApp:
             self._frame_selected_entities = tuple(
                 self.simulation.entities[entity_id] for entity_id in self.selected_entities
             )
-            pygame.draw.rect(screen, self.BACKGROUND, self.canvas_rect)
             previous_clip = screen.get_clip()
             screen.set_clip(self.canvas_rect)
+            # Terrain is opaque. Clear only the uncovered margins of the canvas.
+            canvas = self.canvas_rect
+            covered = canvas.clip(pygame.Rect(self._frame_map_origin, map_pixel_size))
+            if not covered:
+                screen.fill(self.BACKGROUND)
+            elif covered != canvas:
+                screen.fill(
+                    self.BACKGROUND, (canvas.left, canvas.top, canvas.w, covered.top - canvas.top)
+                )
+                screen.fill(
+                    self.BACKGROUND,
+                    (canvas.left, covered.bottom, canvas.w, canvas.bottom - covered.bottom),
+                )
+                screen.fill(
+                    self.BACKGROUND,
+                    (canvas.left, covered.top, covered.left - canvas.left, covered.h),
+                )
+                screen.fill(
+                    self.BACKGROUND,
+                    (covered.right, covered.top, canvas.right - covered.right, covered.h),
+                )
             self._software_renderer.draw_map(self, screen)
             self._draw_resource_sites(screen)
             self._draw_spatial_input(screen)

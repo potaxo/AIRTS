@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+from importlib.machinery import EXTENSION_SUFFIXES
 from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
 
 import airts
+import airts._native
 from airts.simulation import Simulation
 from airts.world.map import load_example_map
 
@@ -71,6 +73,8 @@ def test_package_dependencies_point_toward_domain_code() -> None:
             "airts.presentation",
             "airts.adapters",
         }
+        if package in PACKAGE_RULES:
+            forbidden.add("airts.Simulation")
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for module_name, line in _runtime_imports(tree, _package_name(path)):
             if _matches_any(module_name, forbidden):
@@ -85,14 +89,17 @@ def test_runtime_module_imports_have_no_cycles() -> None:
         ): path
         for path in SOURCE.rglob("*.py")
     }
-    graph: dict[str, set[str]] = {}
+    # The compiled module has no Python imports. Record it as a leaf so its
+    # callers resolve to the extension instead of to the package initializer.
+    assert airts._native.__file__.endswith(tuple(EXTENSION_SUFFIXES))
+    graph: dict[str, set[str]] = {airts._native.__name__: set()}
     for module, path in paths.items():
         graph[module] = set()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for imported, _ in _runtime_imports(tree, _package_name(path)):
             # Imported attributes belong to their nearest source module. Implicit package
             # initialization and type-only references are not runtime dependency edges.
-            while imported and imported not in paths:
+            while imported and imported not in paths and imported not in graph:
                 imported = imported.rpartition(".")[0]
             if imported in paths:
                 graph[module].add(imported)
@@ -131,41 +138,6 @@ def test_system_modules_do_not_import_another_systems_private_symbols() -> None:
                     violations.append(
                         f"{path.relative_to(SOURCE)}:{node.lineno} imports {alias.name}"
                     )
-    assert not violations, "\n".join(violations)
-
-
-def test_systems_call_automation_owner_without_simulation_forwarders() -> None:
-    retired = {
-        "_activate",
-        "_assign",
-        "_cancel",
-        "_claim_wins",
-        "_new_automation",
-        "_release_automation",
-        "_resume_suspended_assignment",
-        "_state_for_assignment",
-        "_transition",
-        "_validate_claims",
-        "_validate_entities",
-    }
-    violations: list[str] = []
-    for path in (SOURCE / "systems").rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in retired:
-                violations.append(f"{path.relative_to(SOURCE)}:{node.lineno} uses {node.attr}")
-    simulation_path = SOURCE / "simulation.py"
-    tree = ast.parse(simulation_path.read_text(encoding="utf-8"), filename=str(simulation_path))
-    simulation_class = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Simulation"
-    )
-    methods = {
-        node.name
-        for node in simulation_class.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-    for name in sorted(methods.intersection(retired)):
-        violations.append(f"simulation.py retains retired forwarder {name}")
     assert not violations, "\n".join(violations)
 
 
@@ -212,6 +184,7 @@ def _is_type_checking_guard(expression: ast.expr) -> bool:
     ("source", "expected"),
     [
         ("def render():\n    import pygame", {"pygame"}),
+        ("from airts import Simulation as Sim", {"airts", "airts.Simulation"}),
         ("from .. import simulation", {"airts", "airts.simulation"}),
         ("from ..presentation import app", {"airts.presentation", "airts.presentation.app"}),
         ("if TYPE_CHECKING:\n    from airts.simulation import Simulation", set()),

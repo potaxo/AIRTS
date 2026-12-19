@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.army_scenarios import UNIT_COUNT, thousand_tank_simulation
 from tests.performance.frame_pacing import RealFpsProbe, assert_real_fps
 
 from airts.contracts.automations import AutomationKind, AutomationStatus
@@ -19,9 +20,7 @@ from airts.contracts.commands import (
 from airts.contracts.spatial import Point, rectangle_region
 from airts.presentation.app import AirtsApp
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 
-UNIT_COUNT = 1_000
 TARGET_FPS = 100
 MEASURED_FRAMES = 100
 SIMULATION_INTERVAL_FRAMES = TARGET_FPS // Simulation.TICKS_PER_SECOND
@@ -29,39 +28,6 @@ MINIMUM_PROGRESSING_UNITS = 100
 MAXIMUM_REPRESENTATIVE_PATHS = 32
 
 OrderFactory = Callable[[tuple[str, ...]], MoveCommand | CreatePatrolCommand | CreateDefendCommand]
-
-
-def _simulation() -> tuple[Simulation, tuple[str, ...]]:
-    entity_ids = tuple(f"unit_{index:04d}" for index in range(UNIT_COUNT))
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": "thousand_unit_100fps",
-                "name": "Thousand Unit 100 Real FPS",
-                "width": 80,
-                "height": 60,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [
-                        [0, 23, 80, 4, "road"],
-                        [24, 30, 14, 14, "forest"],
-                        [48, 42, 20, 4, "road"],
-                    ],
-                },
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [index % 50 + 0.5, index // 50 + 0.5],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
-        ),
-        random_seed=73,
-    )
-    return simulation, entity_ids
 
 
 def _move_order(entity_ids: tuple[str, ...]) -> MoveCommand:
@@ -133,7 +99,7 @@ def test_thousand_selected_units_execute_and_render_at_100_real_fps(
 ) -> None:
     """Measure one interactive second without excluding command or simulation work."""
 
-    simulation, entity_ids = _simulation()
+    simulation, entity_ids = thousand_tank_simulation()
     app, surface = _rendering_app(simulation, entity_ids)
     initial_positions = {
         entity_id: simulation.entities[entity_id].position for entity_id in entity_ids
@@ -163,7 +129,7 @@ def test_thousand_selected_units_execute_and_render_at_100_real_fps(
 def test_thousand_selected_unit_paths_are_visible_but_bounded() -> None:
     """Large selections retain route feedback without drawing one full path per unit."""
 
-    simulation, entity_ids = _simulation()
+    simulation, entity_ids = thousand_tank_simulation()
     result = simulation.execute(_move_order(entity_ids))
     app, surface = _rendering_app(simulation, entity_ids)
 

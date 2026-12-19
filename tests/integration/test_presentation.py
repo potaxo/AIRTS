@@ -14,6 +14,7 @@ from tests.integration.scenarios import (
     interaction_simulation,
     runtime_map,
 )
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import SaveSnapshot, load_simulation, write_save
 from airts.contracts.automations import (
@@ -247,18 +248,14 @@ def test_repair_shortcut_only_deselects_units_after_success(service_available: b
 
 
 def test_extractor_selection_has_no_manual_income_action() -> None:
-    game_map = load_map_data(
-        {
-            "id": "multi_generator_ui",
-            "name": "Multi-generator UI test map",
-            "width": 12,
-            "height": 12,
-            "terrain": {"default": "grass"},
-            "entities": [
-                {"id": "generator_1", "kind": "resource_generator", "position": [1, 1]},
-                {"id": "generator_2", "kind": "resource_generator", "position": [5, 1]},
-            ],
-        }
+    game_map = scenario_map(
+        "multi_generator_ui",
+        "Multi-generator UI test map",
+        (12, 12),
+        [
+            placement("generator_1", "resource_generator", 1, 1),
+            placement("generator_2", "resource_generator", 5, 1),
+        ],
     )
     app = AirtsApp(Simulation(game_map))
     pygame.font.init()
@@ -559,21 +556,17 @@ def test_selection_drag_outside_canvas_excludes_offscreen_units(
     additive: bool, release_area: str
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "selection_clip",
-                "name": "Selection clipping",
-                "width": 64,
-                "height": 64,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "visible", "kind": "scout", "position": [32.5, 32.5]},
-                    {"id": "bottom-edge", "kind": "scout", "position": [32.5, 47.5]},
-                    {"id": "below", "kind": "scout", "position": [32.5, 49.5]},
-                    {"id": "left", "kind": "scout", "position": [13.5, 32.5]},
-                    {"id": "right", "kind": "scout", "position": [50.5, 32.5]},
-                ],
-            }
+        scenario_map(
+            "selection_clip",
+            "Selection clipping",
+            (64, 64),
+            [
+                placement("visible", "scout", 32.5, 32.5),
+                placement("bottom-edge", "scout", 32.5, 47.5),
+                placement("below", "scout", 32.5, 49.5),
+                placement("left", "scout", 13.5, 32.5),
+                placement("right", "scout", 50.5, 32.5),
+            ],
         )
     )
     app = AirtsApp(simulation)

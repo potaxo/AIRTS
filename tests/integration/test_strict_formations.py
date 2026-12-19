@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import PersistenceError, capture_save, load_simulation_data
 from airts.adapters.replay import capture_replay, run_replay
@@ -27,25 +28,22 @@ from airts.world.map import load_map_data
 
 def army(*, narrow: bool = False) -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "strict_formation",
-                "name": "Strict formation",
-                "width": 64,
-                "height": 40,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": (
-                        [[26, 0, 3, 19, "water"], [26, 21, 3, 19, "water"]] if narrow else []
-                    ),
-                },
-                "entities": [
-                    {"id": "a", "kind": "scout", "position": [5.5, 16.5]},
-                    {"id": "b", "kind": "light_tank", "position": [7.5, 16.5]},
-                    {"id": "c", "kind": "heavy_tank", "position": [5.5, 22.5]},
-                    {"id": "enemy", "kind": "builder", "owner": "enemy", "position": [59.5, 32.5]},
-                ],
-            }
+        scenario_map(
+            "strict_formation",
+            "Strict formation",
+            (64, 40),
+            [
+                placement("a", "scout", 5.5, 16.5),
+                placement("b", "light_tank", 7.5, 16.5),
+                placement("c", "heavy_tank", 5.5, 22.5),
+                placement("enemy", "builder", 59.5, 32.5, owner="enemy"),
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": (
+                    [[26, 0, 3, 19, "water"], [26, 21, 3, 19, "water"]] if narrow else []
+                ),
+            },
         )
     )
 

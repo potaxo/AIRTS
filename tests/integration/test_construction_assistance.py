@@ -2,9 +2,10 @@
 
 import pygame
 import pytest
-from tests.integration.scenarios import builder_factory_simulation
+from tests.integration.scenarios import builder_factory_simulation, save_document
+from tests.maps import placement, scenario_map
 
-from airts.adapters.persistence import SAVE_SCHEMA, load_simulation_data
+from airts.adapters.persistence import load_simulation_data
 from airts.adapters.replay import capture_replay, run_replay
 from airts.contracts.automations import AutomationStatus, ConstructionParameters
 from airts.contracts.commands import (
@@ -36,21 +37,8 @@ def assistance_world(*, hub: bool = False) -> Simulation:
     if hub:
         entities.append({"id": "hub", "kind": "repair_hub", "position": [18, 10]})
     return Simulation(
-        load_map_data(
-            {
-                "id": "construction-assistance",
-                "name": "Construction assistance",
-                "width": 40,
-                "height": 28,
-                "terrain": {"default": "grass"},
-                "entities": entities,
-            }
-        )
+        scenario_map("construction-assistance", "Construction assistance", (40, 28), entities)
     )
-
-
-def document(world: Simulation) -> dict[str, object]:
-    return {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": world.export_state()}
 
 
 def start_scaffold(world: Simulation) -> tuple[str, ConstructionParameters]:
@@ -89,7 +77,7 @@ def test_right_click_resumes_orphan_scaffold_without_repaying(interruption: str)
     assert world.entities["helper"].repair_target_id == site.entity_id
     assert world.command_history[-1]["command"]["type"] == "repair_building"
     world.advance(2)
-    restored = load_simulation_data(document(world))
+    restored = load_simulation_data(save_document(world))
     for instance in (world, restored):
         instance.advance(30)
         assert instance.entities[site.entity_id].is_complete
@@ -115,7 +103,7 @@ def test_hub_finishes_existing_site_and_synchronizes_construction_job(paused: bo
     assert site.construction_progress > before
     assert world.entities["hub"].repair_target_id == site.entity_id
     assert (world.entities["hub"], site) in tuple(work_sources(world))
-    restored = load_simulation_data(document(world))
+    restored = load_simulation_data(save_document(world))
     for instance in (world, restored):
         for _ in range(120):
             instance.advance()
@@ -182,7 +170,7 @@ def test_queued_scaffold_assistance_survives_save_and_continues_after_movement()
     assert world.execute(
         RepairBuildingCommand(("helper",), parameters.site_entity_id or "", queued=True)
     ).accepted
-    restored = load_simulation_data(document(world))
+    restored = load_simulation_data(save_document(world))
     for instance in (world, restored):
         instance.advance(80)
         assert instance.entities[parameters.site_entity_id or ""].is_complete
@@ -221,7 +209,7 @@ def test_blueprint_moves_idle_friendlies_by_paths_then_charges_only_after_disc_c
         unit = world.entities[key]
         assert unit.position == position and unit.path
         assert unit.last_player_control_tick is None
-    restored = load_simulation_data(document(world))
+    restored = load_simulation_data(save_document(world))
     for _ in range(80):
         world.advance()
         restored.advance()
@@ -273,26 +261,23 @@ def test_blueprint_never_replaces_an_existing_order_or_enemy_idle_unit(order: st
 
 def test_blueprint_waits_with_diagnostics_when_no_idle_unit_can_reach_an_exit() -> None:
     world = Simulation(
-        load_map_data(
-            {
-                "id": "sealed-blueprint",
-                "name": "Sealed blueprint",
-                "width": 16,
-                "height": 16,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [
-                        [4, 4, 5, 1, "rock"],
-                        [4, 8, 5, 1, "rock"],
-                        [4, 5, 1, 3, "rock"],
-                        [8, 5, 1, 3, "rock"],
-                    ],
-                },
-                "entities": [
-                    {"id": "builder", "kind": "builder", "position": [9.5, 9.5]},
-                    {"id": "scout", "kind": "scout", "position": [6.5, 6.5]},
+        scenario_map(
+            "sealed-blueprint",
+            "Sealed blueprint",
+            (16, 16),
+            [
+                placement("builder", "builder", 9.5, 9.5),
+                placement("scout", "scout", 6.5, 6.5),
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": [
+                    [4, 4, 5, 1, "rock"],
+                    [4, 8, 5, 1, "rock"],
+                    [4, 5, 1, 3, "rock"],
+                    [8, 5, 1, 3, "rock"],
                 ],
-            }
+            },
         )
     )
     result = world.execute(CreateConstructionCommand("builder", EntityKind.REPAIR_HUB, Point(5, 5)))

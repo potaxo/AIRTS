@@ -4,10 +4,9 @@ from pathlib import Path
 
 import pygame
 import pytest
-from tests.integration.scenarios import builder_factory_simulation
+from tests.integration.scenarios import builder_factory_simulation, save_document
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     load_simulation,
     load_simulation_data,
@@ -245,6 +244,4 @@ def test_saved_deployments_reject_malformed_state(case: str) -> None:
     else:
         deployment["defend_automation_id"] = "missing"
     with pytest.raises(PersistenceError, match="production|deployment"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(world, state=state))

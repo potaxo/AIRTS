@@ -7,11 +7,16 @@ from dataclasses import dataclass
 from enum import StrEnum
 from importlib import resources
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
+import airts._native as _native
 from airts.contracts.spatial import Point
 from airts.world.units.catalog import EntityKind
 from airts.world.units.schema import EntityCategory
+
+if TYPE_CHECKING:
+    from airts.world._numeric import BoolArray
+    from airts.world.entities import Entity
 
 Cell = tuple[int, int]
 
@@ -404,6 +409,19 @@ class OccupancyGrid:
 
     def occupants(self, cell: Cell) -> frozenset[str]:
         return frozenset(self._cells.get(cell, ()))
+
+    def spawn_blockers(
+        self,
+        entities: dict[str, Entity],
+        radii: dict[EntityKind, float],
+        choices: tuple[tuple[Cell, tuple[Cell, ...]], ...],
+        obstacles: BoolArray,
+        radius: float,
+        first_only: bool,
+    ) -> tuple[Cell | None, list[Entity], int]:
+        return _native.spawn_blockers(
+            self._cells, entities, radii, choices, obstacles, radius, first_only
+        )
 
     def occupants_in(self, left: int, top: int, right: int, bottom: int) -> set[str]:
         """Collect distinct IDs in a half-open cell rectangle, clipped to the map."""

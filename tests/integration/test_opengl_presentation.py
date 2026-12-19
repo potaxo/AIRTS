@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 from tests.scout_scenario import head_on_scout_simulation
 
 from airts.contracts.commands import MoveCommand
@@ -331,22 +332,11 @@ def test_native_overlay_status_refreshes_in_bounded_tick_buckets() -> None:
     """CPU-rendered status text is coalesced while GPU world batches update every tick."""
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "overlay_refresh",
-                "name": "Overlay Refresh",
-                "width": 4,
-                "height": 4,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "scout",
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [1.5, 1.5],
-                    }
-                ],
-            }
+        scenario_map(
+            "overlay_refresh",
+            "Overlay Refresh",
+            (4, 4),
+            [placement("scout", "scout", 1.5, 1.5)],
         )
     )
     app = _native_four_k_app(simulation, ())
@@ -411,34 +401,15 @@ def test_opengl_normal_scene_preserves_full_health_bars_and_outer_selection_outl
     """Small selections retain the detailed health and individual outline feedback."""
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "opengl_detail_scene",
-                "name": "OpenGL Detail Scene",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "selected_scout",
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [3.5, 3.5],
-                    },
-                    {
-                        "id": "enemy_scout",
-                        "kind": "scout",
-                        "owner": "enemy",
-                        "position": [7.5, 7.5],
-                    },
-                    {
-                        "id": "factory",
-                        "kind": "factory",
-                        "owner": "player",
-                        "position": [8, 2],
-                    },
-                ],
-            }
+        scenario_map(
+            "opengl_detail_scene",
+            "OpenGL Detail Scene",
+            (12, 12),
+            [
+                placement("selected_scout", "scout", 3.5, 3.5),
+                placement("enemy_scout", "scout", 7.5, 7.5, owner="enemy"),
+                placement("factory", "factory", 8, 2),
+            ],
         )
     )
     app = _native_four_k_app(simulation, ("selected_scout",))
@@ -502,28 +473,14 @@ def test_opengl_frame_batches_live_projectile_feedback_on_the_gpu() -> None:
     """OpenGL must not route active combat effects through the CPU overlay texture."""
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "opengl_projectile_scene",
-                "name": "OpenGL Projectile Scene",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "player_scout",
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [3.5, 3.5],
-                    },
-                    {
-                        "id": "enemy_scout",
-                        "kind": "scout",
-                        "owner": "enemy",
-                        "position": [6.5, 3.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "opengl_projectile_scene",
+            "OpenGL Projectile Scene",
+            (12, 12),
+            [
+                placement("player_scout", "scout", 3.5, 3.5),
+                placement("enemy_scout", "scout", 6.5, 3.5, owner="enemy"),
+            ],
         )
     )
     app = _native_four_k_app(simulation, ("player_scout",))
@@ -549,22 +506,11 @@ def test_gpu_interpolates_fixed_tick_motion_without_rebuilding_the_frame() -> No
     """A 100+ FPS frontend must present distinct positions between 10 Hz simulation ticks."""
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "gpu_interpolation",
-                "name": "GPU Interpolation",
-                "width": 20,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "scout",
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [2.5, 5.5],
-                    }
-                ],
-            }
+        scenario_map(
+            "gpu_interpolation",
+            "GPU Interpolation",
+            (20, 12),
+            [placement("scout", "scout", 2.5, 5.5)],
         )
     )
     app = _native_four_k_app(simulation, ("scout",))
@@ -627,18 +573,14 @@ def test_gpu_interpolates_fixed_tick_motion_without_rebuilding_the_frame() -> No
 
 def test_immutable_projectile_traces_reuse_world_geometry_and_expire() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "trace_cache",
-                "name": "Trace cache",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "scout", "kind": "scout", "position": [3.5, 3.5]},
-                    {"id": "enemy", "kind": "scout", "owner": "enemy", "position": [6.5, 3.5]},
-                ],
-            }
+        scenario_map(
+            "trace_cache",
+            "Trace cache",
+            (12, 12),
+            [
+                placement("scout", "scout", 3.5, 3.5),
+                placement("enemy", "scout", 6.5, 3.5, owner="enemy"),
+            ],
         )
     )
     simulation.advance(4)

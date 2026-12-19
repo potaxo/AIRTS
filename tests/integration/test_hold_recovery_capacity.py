@@ -18,69 +18,34 @@ from airts.systems.movement import HOLD_TOLERANCE
 from airts.world.units.catalog import EntityKind
 
 
-@pytest.mark.parametrize("unit_count", [100, 400, 1_000])
-@pytest.mark.parametrize("behavior", ["hold", "settled-defend"])
-def test_vacant_compatible_hold_anchor_recovers_without_persistent_pull(
-    unit_count: int, behavior: str
+@pytest.mark.parametrize(
+    ("unit_count", "behavior", "direction", "count"),
+    [
+        *[
+            (n, mode, Point(1, 0), 1)
+            for n in (100, 400, 1000)
+            for mode in ("hold", "settled-defend")
+        ],
+        (100, "hold", Point(-1, 0), 1),
+        (100, "hold", Point(0, -1), 1),
+        (100, "hold", Point(0, 1), 1),
+        (100, "hold", Point(1, 0), 3),
+    ],
+)
+def test_displaced_members_recover_their_original_anchors(
+    unit_count: int, behavior: str, direction: Point, count: int
 ) -> None:
-    simulation, ids, selected, anchors, automation_id = _resting_formation(unit_count, behavior)
-    identities = {key: simulation.entities[key] for key in ids}
-    # Preparation is legal and separate from the normal-operation replay: one body has
-    # yielded beyond the formation, leaving its unique, compatible original anchor empty.
-    _displace_legally(simulation, ids, selected, Point(1, 0))
-    before = _positions(simulation, ids)
-    checks = RecoveryChecks(simulation, ids)
-    for _ in range(1_000):
-        before, _ = checks.advance_weak(before)
-    _assert_restored_and_stable(simulation, ids, anchors, behavior, automation_id)
-    for key in ids:
-        assert simulation.entities[key] is identities[key]
-
-
-@pytest.mark.parametrize("direction", [Point(-1, 0), Point(0, -1), Point(0, 1)])
-def test_compatible_hold_return_has_no_fixed_direction_priority(direction: Point) -> None:
-    simulation, ids, selected, anchors, _ = _resting_formation(100)
+    simulation, ids, selected, anchors, automation_id = _resting_formation(
+        unit_count, behavior, selected_count=count
+    )
     _displace_legally(simulation, ids, selected, direction)
     before = _positions(simulation, ids)
     checks = RecoveryChecks(simulation, ids)
     for _ in range(1_000):
         before, _ = checks.advance_weak(before)
-    _assert_restored_and_stable(simulation, ids, anchors, "hold")
-
-
-def test_multiple_displaced_hold_members_all_return_to_their_original_anchors() -> None:
-    simulation, ids, selected, anchors, _ = _resting_formation(100, selected_count=3)
-    _displace_legally(simulation, ids, selected, Point(1, 0))
-    before = _positions(simulation, ids)
-    checks = RecoveryChecks(simulation, ids)
-    for _ in range(1_000):
-        before, _ = checks.advance_weak(before)
-    _assert_restored_and_stable(simulation, ids, anchors, "hold")
-
-
-def test_actual_strong_passage_preserves_and_recovers_all_passive_hold_anchors() -> None:
-    simulation, ids, selected, anchors, _ = _resting_formation(100)
-    passive = tuple(key for key in ids if key not in selected)
-    passive_anchors = {key: anchors[key] for key in passive}
-    assert simulation.execute(MoveCommand(selected, Point(70, 48))).accepted
-    destination = simulation.entities[selected[0]].move_target
-    assert destination is not None
-    before = _positions(simulation, ids)
-    checks = RecoveryChecks(simulation, ids)
-    for _ in range(1_000):
-        after, metrics = checks.advance(before)
-        checks.assert_passive_half_steps(passive, before, after)
-        before = after
-        assert metrics[2] <= 1e-7
-    assert not simulation.entities[selected[0]].path
-    completed = next(
-        event
-        for event in reversed(simulation.events.events)
-        if event.subject_id == selected[0] and event.event_type.value == "movement_completed"
-    )
-    assert Point(*completed.details["position"]).distance_to(destination) <= 1e-8
-    assert simulation.entities[selected[0]].position.distance_to(destination) <= 0.6
-    _assert_restored_and_stable(simulation, passive, passive_anchors, "hold")
+    _assert_restored_and_stable(simulation, ids, anchors, behavior, automation_id)
+    assert set(simulation.entities) == set(ids)
+    assert all(simulation.entities[key].entity_id == key for key in ids)
 
 
 @pytest.mark.parametrize("displace_second", [False, True])
@@ -105,7 +70,7 @@ def test_independent_hold_destination_regions_recover_without_shared_leader(
     for _ in range(1_000):
         before, _ = checks.advance_weak(before)
         if not displace_second:
-            assert abs(_positions(simulation, second) - untouched).max() <= 1e-8
+            assert abs(before[len(first) :] - untouched).max() <= 1e-8
     _assert_restored_and_stable(simulation, ids, anchors, "hold")
 
 
@@ -113,26 +78,11 @@ def test_repeated_strong_pressure_restarts_return_and_preserves_passive_anchors(
     simulation, ids, selected, anchors, _ = _resting_formation(100)
     passive = tuple(key for key in ids if key not in selected)
     passive_anchors = {key: anchors[key] for key in passive}
-    before = _positions(simulation, ids)
     checks = RecoveryChecks(simulation, ids)
     for destination in (Point(70, 48), Point(25, 48)):
         assert simulation.execute(MoveCommand(selected, destination)).accepted
-        accepted_target = simulation.entities[selected[0]].move_target
-        assert accepted_target is not None
-        for _ in range(1_000):
-            after, metrics = checks.advance(before)
-            checks.assert_passive_half_steps(passive, before, after)
-            before = after
-            assert metrics[2] <= 1e-7
-        completed = next(
-            event
-            for event in reversed(simulation.events.events)
-            if event.subject_id == selected[0] and event.event_type.value == "movement_completed"
-        )
-        assert Point(*completed.details["position"]).distance_to(accepted_target) <= 1e-8
-        assert simulation.entities[selected[0]].position.distance_to(accepted_target) <= 0.6
+        checks.check_passage(selected[0], 1_000)
         _assert_restored_and_stable(simulation, passive, passive_anchors, "hold")
-        before = _positions(simulation, ids)
 
 
 def test_mixed_profiles_return_with_their_existing_half_speed_budgets() -> None:
@@ -185,16 +135,5 @@ def test_new_strong_request_during_joint_return_preserves_other_hold_intents() -
     assert target is not None and simulation.entities[commanded].hold_anchor is None
     assert simulation.entities[commanded].recovery_request_tick is None
     assert not simulation.entities[commanded].recovery_released
-    for _ in range(1_000):
-        after, metrics = checks.advance(before)
-        checks.assert_passive_half_steps(passive, before, after)
-        before = after
-        assert metrics[2] <= 1e-7
-    completed = next(
-        event
-        for event in reversed(simulation.events.events)
-        if event.subject_id == commanded and event.event_type.value == "movement_completed"
-    )
-    assert Point(*completed.details["position"]).distance_to(target) <= 1e-8
-    assert simulation.entities[commanded].position.distance_to(target) <= 0.6
+    checks.check_passage(commanded, 1_000)
     _assert_restored_and_stable(simulation, passive, passive_anchors, "hold")

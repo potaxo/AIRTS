@@ -6,6 +6,7 @@ import pygame
 import pytest
 from tests.integration.opponent_scenarios import opening_army, opponent_scenario
 from tests.integration.scenarios import builder_factory_simulation
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -16,32 +17,22 @@ from airts.contracts.spatial import Point
 from airts.presentation.app import AirtsApp
 from airts.presentation.ui.selection import draw_selection
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 def weapon_simulation(kind: EntityKind) -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "new-land-weapons",
-                "name": "New land weapons",
-                "width": 32,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "gun", "kind": kind.value, "position": [2.5, 10.5]},
-                    {"id": "target", "kind": "builder", "owner": "enemy", "position": [11.5, 10.5]},
-                    {"id": "near", "kind": "builder", "owner": "enemy", "position": [10.5, 10.5]},
-                    {
-                        "id": "outside",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [13.5, 10.5],
-                    },
-                    {"id": "friend", "kind": "builder", "position": [11.5, 11.5]},
-                ],
-            }
+        scenario_map(
+            "new-land-weapons",
+            "New land weapons",
+            (32, 24),
+            [
+                placement("gun", kind.value, 2.5, 10.5),
+                placement("target", "builder", 11.5, 10.5, owner="enemy"),
+                placement("near", "builder", 10.5, 10.5, owner="enemy"),
+                placement("outside", "builder", 13.5, 10.5, owner="enemy"),
+                placement("friend", "builder", 11.5, 11.5),
+            ],
         )
     )
 

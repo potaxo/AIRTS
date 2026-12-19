@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import pytest
 from tests.integration.scenarios import interaction_simulation
+from tests.maps import placement, scenario_map
 
 from airts.contracts.automations import AutomationStatus
 from airts.contracts.commands import (
@@ -24,7 +25,7 @@ from airts.contracts.spatial import (
     SpatialTarget,
 )
 from airts.simulation import Simulation
-from airts.world.map import GameMap, load_map_data
+from airts.world.map import GameMap
 
 
 def test_crossing_units_recover_and_are_deterministic() -> None:
@@ -63,15 +64,12 @@ def test_manual_movement_reaches_target_on_fixed_ticks(
 
 
 def test_unreachable_move_is_rejected_without_partial_movement() -> None:
-    game_map = load_map_data(
-        {
-            "id": "obstacle",
-            "name": "Obstacle",
-            "width": 8,
-            "height": 6,
-            "terrain": {"default": "grass", "rectangles": [[3, 0, 1, 6, "water"]]},
-            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 2.5]}],
-        }
+    game_map = scenario_map(
+        "obstacle",
+        "Obstacle",
+        (8, 6),
+        [placement("unit", "scout", 1.5, 2.5)],
+        terrain={"default": "grass", "rectangles": [[3, 0, 1, 6, "water"]]},
     )
     simulation = Simulation(game_map)
 
@@ -99,15 +97,8 @@ def test_invalid_command_does_not_mutate_world_state(
 
 
 def test_building_cannot_receive_a_movement_command() -> None:
-    game_map = load_map_data(
-        {
-            "id": "building",
-            "name": "Building",
-            "width": 10,
-            "height": 10,
-            "terrain": {"default": "grass", "rectangles": []},
-            "entities": [{"id": "factory", "kind": "factory", "position": [2, 2]}],
-        }
+    game_map = scenario_map(
+        "building", "Building", (10, 10), [placement("factory", "factory", 2, 2)]
     )
     simulation = Simulation(game_map)
 
@@ -216,18 +207,14 @@ def test_group_move_allocates_distinct_destination_cells(
 
 
 def test_building_footprint_is_a_hard_pathfinding_obstacle() -> None:
-    game_map = load_map_data(
-        {
-            "id": "building_path",
-            "name": "Building Path",
-            "width": 13,
-            "height": 9,
-            "terrain": {"default": "grass", "rectangles": []},
-            "entities": [
-                {"id": "unit", "kind": "scout", "position": [1.5, 4.5]},
-                {"id": "factory", "kind": "factory", "position": [4, 2]},
-            ],
-        }
+    game_map = scenario_map(
+        "building_path",
+        "Building Path",
+        (13, 9),
+        [
+            placement("unit", "scout", 1.5, 4.5),
+            placement("factory", "factory", 4, 2),
+        ],
     )
     simulation = Simulation(game_map)
 

@@ -10,8 +10,9 @@ from tests.integration.opponent_scenarios import (
     fragmented_army,
     opponent_scenario,
 )
+from tests.integration.scenarios import save_document
 
-from airts.adapters.persistence import MATCH_SAVE_SCHEMA, load_simulation_data
+from airts.adapters.persistence import load_simulation_data
 from airts.contracts.automations import AutomationStatus, ProductionParameters
 from airts.contracts.commands import (
     CreateConstructionCommand,
@@ -108,11 +109,7 @@ def test_committed_mass_army_survives_losses_and_load_without_regrouping() -> No
     for index in range(400, 600):
         simulation.remove_entity(f"army_{index:04d}")
     restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        },
+        save_document(simulation),
         record_history=False,
     )
     restored.advance(30)
@@ -142,13 +139,7 @@ def test_rich_background_batches_respect_manual_pauses_and_survive_save() -> Non
         and job.parameters.factory_id != "factory_0"
         for job in simulation.live_automations
     )
-    restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     simulation.advance(20)
     restored.advance(20)
     assert restored.export_state() == simulation.export_state()

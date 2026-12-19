@@ -11,8 +11,10 @@ is planned; the playable game currently uses mouse/keyboard controls and rule-ba
 
 ## Requirements and setup
 
-Use Windows, PowerShell, and Python 3.13. The default renderer requires an OpenGL 3.3-compatible
-graphics driver. From the repository root:
+Use Windows, PowerShell, and 64-bit CPython 3.13 with its headers and import library.
+Source installs compile the C++17 simulation extension. Install Visual Studio Build Tools
+with Desktop development with C++ or put a 64-bit MinGW-w64 UCRT `g++` on PATH.
+The default renderer requires an OpenGL 3.3-compatible graphics driver. From the repository root:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -23,6 +25,9 @@ py -3.13 -m venv .venv
 Dependencies are declared in [pyproject.toml](pyproject.toml), including `pygame-ce`, ModernGL,
 NumPy, and Numba. The first simulation startup, or the first startup after kernel changes,
 can take several seconds while Numba compiles CPU kernels. Later launches reuse its disk cache.
+After changes under `native/`, close running game processes and rebuild with
+`.\.venv\Scripts\python -m pip install -e . --no-deps`. The packaged game includes
+the compiled extension and needs no compiler.
 
 OpenGL startup errors are reported. To explicitly use software rendering:
 
@@ -311,7 +316,8 @@ multiplier. This local display option starts OFF; turning it OFF hides the AI ro
 The HUD shows **Real FPS** for battlefield updates and **Sim TPS** for completed simulation steps
 per wall-clock second. Settings also shows **Submit FPS** and simulation speed relative to 1x.
 The [performance contract](docs/milestones/performance.md#fps-and-rendering) defines the measurements
-and acceptance workloads.
+and acceptance workloads. Use the [large-save benchmark](docs/milestones/performance.md#large-save-benchmark)
+to measure a saved battle and check that it can resume without overwriting the original.
 Native OpenGL keeps drawing the last completed world while simulation advances. Camera-key panning
 continues; orders, pause and saves take effect at the next complete simulation boundary. Display FPS
 can therefore remain high while an overloaded battle progresses more slowly than the chosen speed.

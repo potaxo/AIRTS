@@ -201,9 +201,14 @@ class SoftwareRenderer:
             max(1, round(origin_x + right * tile) - start[0]),
             max(1, round(origin_y + bottom * tile) - start[1]),
         )
-        key = (tuple(crop), size, detailed)
+        key = (tuple(crop), size, detailed, screen.get_bitsize(), screen.get_masks())
         if key != self._viewport_terrain_key:
-            self._scaled_map_surface = pygame.transform.scale(source.subsurface(crop), size)
+            patch = source.subsurface(crop)
+            # Convert the small source once. Otherwise each redraw converts the
+            # entire scaled RGB viewport to the display pixel format.
+            if screen.get_bitsize() == 32 and not screen.get_masks()[3]:
+                patch = patch.convert(screen)
+            self._scaled_map_surface = pygame.transform.scale(patch, size)
             self._viewport_terrain_key = key
         assert self._scaled_map_surface is not None
         screen.blit(self._scaled_map_surface, start)
@@ -275,12 +280,14 @@ class SoftwareRenderer:
             selected_max_x = 0
             selected_max_y = 0
             inspected_ring: tuple[tuple[int, int], int] | None = None
+            previous_style = None
+            sprites: list[tuple[pygame.Surface, int, int]] = []
             for entity_id, entity in view.simulation.entities.items():
-                color = colors[entity.kind] if entity.owner_id == "player" else (218, 78, 78)
-                if view.simulation.game_map.match_slots:
-                    color = match_color(view.simulation.game_map, entity.owner_id)
                 selected = entity_id in selected_entities
-                if entity.category is EntityCategory.BUILDING:
+                kind = entity.kind
+                profile = kind.profile
+                building = profile.category is EntityCategory.BUILDING
+                if building:
                     width, height = entity.kind.profile.footprint
                     rectangle = pygame.Rect(
                         origin_x + round(entity.position.x * tile_size),
@@ -300,11 +307,6 @@ class SoftwareRenderer:
                         origin_y + round(entity.position.y * tile_size),
                     )
                     if selected and large_selection:
-                        color = (
-                            min(255, color[0] + 45),
-                            min(255, color[1] + 45),
-                            min(255, color[2] + 45),
-                        )
                         left = center[0] - radius
                         top = center[1] - radius
                         right = center[0] + radius
@@ -321,30 +323,43 @@ class SoftwareRenderer:
                             selected_max_y = max(selected_max_y, bottom)
                     elif entity_id == view.inspected_entity_id:
                         inspected_ring = (center, radius)
-                appearance = APPEARANCES[entity.kind]
-                size = (
-                    max(14 if entity.is_movable else 1, round(appearance.size[0] * tile_size)),
-                    max(14 if entity.is_movable else 1, round(appearance.size[1] * tile_size)),
-                )
+                appearance = APPEARANCES[kind]
                 pose = view.facing.pose(entity_id)
-                layers: tuple[tuple[str | None, float], ...] = (
-                    (appearance.body, pose.body),
-                    (appearance.weapon, pose.weapon),
-                )
-                if appearance.weapon is not None and pose.body == pose.weapon:
-                    layers = ((COMPOSITE_PATHS[entity.kind], pose.body),)
-                for path, angle in layers:
-                    if path is not None:
-                        sprite = self._sprites.get(path, color, size, angle)
-                        blits.append(
-                            (
-                                sprite,
-                                (
-                                    center[0] - sprite.get_width() // 2,
-                                    center[1] - sprite.get_height() // 2,
-                                ),
-                            )
+                tint = selected and large_selection and not building
+                style = kind, entity.owner_id, tint, pose.body, pose.weapon
+                # Neighboring units often share an identical draw recipe. Reuse
+                # only that last recipe, retaining submission and layer order.
+                if style != previous_style:
+                    previous_style = style
+                    color = colors[kind] if entity.owner_id == "player" else (218, 78, 78)
+                    if view.simulation.game_map.match_slots:
+                        color = match_color(view.simulation.game_map, entity.owner_id)
+                    if tint:
+                        color = (
+                            min(255, color[0] + 45),
+                            min(255, color[1] + 45),
+                            min(255, color[2] + 45),
                         )
+                    minimum = 14 if profile.movable else 1
+                    size = (
+                        max(minimum, round(appearance.size[0] * tile_size)),
+                        max(minimum, round(appearance.size[1] * tile_size)),
+                    )
+                    layers: tuple[tuple[str | None, float], ...] = (
+                        (appearance.body, pose.body),
+                        (appearance.weapon, pose.weapon),
+                    )
+                    if appearance.weapon is not None and pose.body == pose.weapon:
+                        layers = ((COMPOSITE_PATHS[kind], pose.body),)
+                    sprites.clear()
+                    for path, angle in layers:
+                        if path is not None:
+                            sprite = self._sprites.get(path, color, size, angle)
+                            sprites.append(
+                                (sprite, sprite.get_width() // 2, sprite.get_height() // 2)
+                            )
+                for sprite, half_width, half_height in sprites:
+                    blits.append((sprite, (center[0] - half_width, center[1] - half_height)))
                 if (
                     not large_selection
                     or entity.health < entity.kind.profile.max_health
@@ -358,7 +373,7 @@ class SoftwareRenderer:
                     )
                     health_width = round(bar_width * entity.health / entity.kind.profile.max_health)
                     health_bars.append((bar, health_width))
-                if entity.category is EntityCategory.BUILDING:
+                if building:
                     for index, progress in enumerate(building_progress(view.simulation, entity)):
                         bar = pygame.Rect(
                             center[0] - bar_width // 2,

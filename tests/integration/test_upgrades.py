@@ -6,9 +6,10 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.integration.scenarios import save_document
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     load_simulation,
     load_simulation_data,
@@ -84,19 +85,15 @@ def upgrade_world(*, match: bool = False) -> Simulation:
 
 def unfinished_income_world(kind: EntityKind, *, hub: bool = False) -> tuple[Simulation, str, str]:
     world = Simulation(
-        load_map_data(
-            {
-                "id": "queued-upgrades",
-                "name": "Queued upgrades",
-                "width": 40,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "builder", "kind": "builder", "position": [8.5, 8.5]},
-                    {"id": "helper", "kind": "builder", "position": [8.5, 9.5]},
-                ]
-                + ([{"id": "hub", "kind": "repair_hub", "position": [17, 10]}] if hub else []),
-            }
+        scenario_map(
+            "queued-upgrades",
+            "Queued upgrades",
+            (40, 24),
+            [
+                placement("builder", "builder", 8.5, 8.5),
+                placement("helper", "builder", 8.5, 9.5),
+            ]
+            + ([placement("hub", "repair_hub", 17, 10)] if hub else []),
         )
     )
     assert world.execute(SetDeveloperModeCommand(True)).accepted
@@ -451,9 +448,7 @@ def test_saves_reject_invalid_upgrade_state(field: str, value: object) -> None:
     state = world.export_state()
     state["entities"]["extractor"]["upgrade"][field] = value  # type: ignore[index]
     with pytest.raises(PersistenceError, match="upgrade"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(world, state=state))
 
 
 @pytest.mark.parametrize("case", ["max_tier", "unfinished", "missing", "missing_queue"])
@@ -472,9 +467,7 @@ def test_saves_reject_incoherent_upgrade_state(case: str) -> None:
     elif case == "missing_queue":
         del state["entities"]["extractor"]["upgrade"]["queued_count"]  # type: ignore[index,attr-defined]
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(world, state=state))
 
 
 def test_selection_buttons_start_cancel_disable_and_display_max_tier() -> None:
@@ -542,18 +535,11 @@ def test_box_selected_buildings_upgrade_affordable_idle_members_while_peers_are_
     kind: EntityKind, tier: int, affordable: int
 ) -> None:
     world = Simulation(
-        load_map_data(
-            {
-                "id": "batch_upgrades",
-                "name": "Batch upgrades",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": f"income_{index}", "kind": kind.value, "position": [2 + index * 4, 2]}
-                    for index in range(4)
-                ],
-            }
+        scenario_map(
+            "batch_upgrades",
+            "Batch upgrades",
+            (24, 16),
+            [placement(f"income_{index}", kind.value, 2 + index * 4, 2) for index in range(4)],
         )
     )
     definition = kind.upgrades[tier - 1]

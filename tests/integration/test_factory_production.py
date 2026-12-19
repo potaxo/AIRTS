@@ -13,6 +13,7 @@ from tests.integration.scenarios import (
     interaction_simulation,
     runtime_map,
 )
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -32,6 +33,7 @@ from airts.contracts.commands import (
     MoveCommand,
     PauseAutomationCommand,
     ReduceProductionCommand,
+    RemoveEntityCommand,
     ResumeAutomationCommand,
     StopCommand,
 )
@@ -41,6 +43,7 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.presentation.app import AirtsApp
 from airts.presentation.ui import automations, selection
 from airts.simulation import Simulation
+from airts.systems.spawning import find_spawn_point, spawn_cell_blockers
 from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
@@ -250,16 +253,38 @@ def test_replacing_continuous_production_preserves_older_finite_jobs() -> None:
     assert simulation.automations[latest.automation_id or ""].reason_code == "FACTORY_QUEUED"
 
 
+def test_exit_batch_sees_live_occupancy_and_keeps_blocker_order() -> None:
+    simulation = Simulation(
+        scenario_map(
+            "blocked-exits",
+            "Blocked exits",
+            (16, 16),
+            [
+                placement("factory", "factory", 4, 4),
+                placement("z", "heavy_tank", 4.5, 2.99),
+                placement("a", "scout", 4.5, 3.5),
+            ],
+        )
+    )
+    factory = simulation.entities["factory"]
+    kind = EntityKind.HEAVY_TANK
+    assert spawn_cell_blockers(simulation, (4, 4), kind) is None
+    assert spawn_cell_blockers(simulation, (-1, 3), kind) is None
+    blockers = spawn_cell_blockers(simulation, (4, 3), kind)
+    assert blockers is not None and [e.entity_id for e in blockers] == ["a", "z"]
+    assert find_spawn_point(simulation, factory, kind) == Point(5.5, 3.5)
+    for key in ("a", "z"):
+        assert simulation.execute(RemoveEntityCommand(key)).accepted
+    assert find_spawn_point(simulation, factory, kind) == Point(4.5, 3.5)
+
+
 def test_production_waits_when_no_spawn_cell_is_available() -> None:
-    game_map = load_map_data(
-        {
-            "id": "blocked_factory",
-            "name": "Blocked Factory",
-            "width": 6,
-            "height": 6,
-            "terrain": {"default": "water", "rectangles": [[1, 1, 4, 4, "grass"]]},
-            "entities": [{"id": "factory", "kind": "factory", "position": [1, 1]}],
-        }
+    game_map = scenario_map(
+        "blocked_factory",
+        "Blocked Factory",
+        (6, 6),
+        [placement("factory", "factory", 1, 1)],
+        terrain={"default": "water", "rectangles": [[1, 1, 4, 4, "grass"]]},
     )
     simulation = Simulation(game_map)
     created = simulation.execute(CreateProductionCommand("factory", EntityKind.SCOUT, 1))
@@ -274,18 +299,14 @@ def test_production_waits_when_no_spawn_cell_is_available() -> None:
 @pytest.mark.parametrize("kind", [EntityKind.SCOUT, EntityKind.HEAVY_TANK])
 def test_production_preserves_disc_clearance_across_empty_neighbor_cells(kind: EntityKind) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "adjacent_factory_disc",
-                "name": "Adjacent factory disc",
-                "width": 20,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "factory", "kind": "factory", "position": [7, 8]},
-                    {"id": "blocker", "kind": "heavy_tank", "position": [7.5, 6.99]},
-                ],
-            }
+        scenario_map(
+            "adjacent_factory_disc",
+            "Adjacent factory disc",
+            (20, 16),
+            [
+                placement("factory", "factory", 7, 8),
+                placement("blocker", "heavy_tank", 7.5, 6.99),
+            ],
         )
     )
     result = simulation.execute(CreateProductionCommand("factory", kind, 1))
@@ -307,21 +328,18 @@ def test_production_waits_for_actual_disc_capacity_then_resumes_without_new_over
     tmp_path: Path, completed_overrun: int
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "disc_blocked_factory",
-                "name": "Disc blocked factory",
-                "width": 12,
-                "height": 14,
-                "terrain": {
-                    "default": "water",
-                    "rectangles": [[7, 8, 4, 4, "grass"], [7, 6, 1, 2, "grass"]],
-                },
-                "entities": [
-                    {"id": "factory", "kind": "factory", "position": [7, 8]},
-                    {"id": "blocker", "kind": "heavy_tank", "position": [7.5, 6.99]},
-                ],
-            }
+        scenario_map(
+            "disc_blocked_factory",
+            "Disc blocked factory",
+            (12, 14),
+            [
+                placement("factory", "factory", 7, 8),
+                placement("blocker", "heavy_tank", 7.5, 6.99),
+            ],
+            terrain={
+                "default": "water",
+                "rectangles": [[7, 8, 4, 4, "grass"], [7, 6, 1, 2, "grass"]],
+            },
         )
     )
     result = simulation.execute(CreateProductionCommand("factory", EntityKind.HEAVY_TANK, 1))
@@ -359,18 +377,14 @@ def test_production_waits_for_actual_disc_capacity_then_resumes_without_new_over
 
 def test_production_uses_legal_space_within_an_occupied_mobile_cell() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "shared_factory_exit_cell",
-                "name": "Shared factory exit cell",
-                "width": 20,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "factory", "kind": "factory", "position": [7, 8]},
-                    {"id": "blocker", "kind": "scout", "position": [7.01, 7.01]},
-                ],
-            }
+        scenario_map(
+            "shared_factory_exit_cell",
+            "Shared factory exit cell",
+            (20, 16),
+            [
+                placement("factory", "factory", 7, 8),
+                placement("blocker", "scout", 7.01, 7.01),
+            ],
         )
     )
     result = simulation.execute(CreateProductionCommand("factory", EntityKind.SCOUT, 1))
@@ -760,15 +774,11 @@ def test_command_center_builder_production_saves_and_replays(
     tmp_path: Path, continuous: bool
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "command_center_production",
-                "name": "Command center production",
-                "width": 20,
-                "height": 20,
-                "terrain": {"default": "grass"},
-                "entities": [{"id": "center", "kind": "command_center", "position": [5, 5]}],
-            }
+        scenario_map(
+            "command_center_production",
+            "Command center production",
+            (20, 20),
+            [placement("center", "command_center", 5, 5)],
         )
     )
     for command in (

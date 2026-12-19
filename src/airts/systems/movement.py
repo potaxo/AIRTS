@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+import airts._native as _native
 from airts.contracts.automations import (
     DefendParameters,
     PatrolArrival,
@@ -43,8 +44,6 @@ if TYPE_CHECKING:
 # steering, recovery steering, recovery goal, strong/pending/released/tolerance/has goal.
 _MOTION_ROW = Struct("=10d")
 _RETURN_ROW = Struct("=11d")
-_LOOKAHEAD_ROWS = tuple(Struct(f"={2 * count}d") for count in range(LOOKAHEAD_WAYPOINT_LIMIT + 1))
-_LOOKAHEAD_QUERY = Struct("=7d")
 _MOVEMENT_RECORD_WIDTH = 21
 _CHANGED = 1
 _CELL_CHANGED = 2
@@ -87,7 +86,6 @@ class MovementWorkspace:
         self.integers: dict[str, IntArray] = {}
         self.keys = sorted(key for key, entity in entities.items() if entity.is_movable)
         self.movable = frozenset(self.keys)
-        self.waypoint_windows: dict[str, tuple[list[Point], bytes]] = {}
         self.contact_neighbors = ContactNeighborWorkspace()
         kinds = [kind for kind in EntityKind if kind.profile.movable]
         self.profile_indices = {kind: i for i, kind in enumerate(kinds)}
@@ -117,7 +115,6 @@ class MovementWorkspace:
             empty_flags,
             empty_flags,
         )
-        _motion_geometry(empty, empty, empty, empty_flags, empty, np.empty(0))
         _movement_feedback(
             np.empty((0, _MOVEMENT_RECORD_WIDTH)),
             empty,
@@ -136,11 +133,12 @@ class MovementWorkspace:
         self.capacity = max(count, 128, self.capacity * 2)
         self.records = np.empty((self.capacity, _MOVEMENT_RECORD_WIDTH), dtype=np.float64)
         self.lookahead = np.empty((self.capacity, 7), dtype=np.float64)
+        self.waypoints = np.empty((self.capacity * LOOKAHEAD_WAYPOINT_LIMIT, 2), dtype=np.float64)
         self.profile_keys = ()
         self.floats = {
             key: np.empty(
                 (self.capacity, 2)
-                if key in {"positions", "targets", "goals", "recovery_targets", "headings"}
+                if key in {"positions", "targets", "goals", "recovery_targets"}
                 else self.capacity,
                 dtype=np.float64,
             )
@@ -154,7 +152,6 @@ class MovementWorkspace:
                 "masses",
                 "recovery_targets",
                 "tolerances",
-                "headings",
                 "fronts",
             )
         }
@@ -171,7 +168,14 @@ class MovementWorkspace:
         }
         self.integers = {
             key: np.empty(self.capacity, dtype=np.int64)
-            for key in ("ticks", "status", "feedback", "feedback_indices", "contact_cohorts")
+            for key in (
+                "ticks",
+                "status",
+                "feedback",
+                "feedback_indices",
+                "contact_cohorts",
+                "priority",
+            )
         }
         self.integers["work"] = np.empty(4, dtype=np.int64)
 
@@ -224,28 +228,6 @@ def _prepare_motion(
             recovering[i] = released[i] = False
             tolerances[i] = HOLD_TOLERANCE
         stationary[i] = not moving[i]
-
-
-@compile_numeric
-def _motion_geometry(
-    positions: FloatArray,
-    targets: FloatArray,
-    goals: FloatArray,
-    routed: BoolArray,
-    headings: FloatArray,
-    fronts: FloatArray,
-) -> None:
-    """Pack ordering geometry in reusable arrays without per-unit Python temporaries."""
-    for index in range(len(positions)):
-        if routed[index]:
-            px, py = positions[index]
-            gx, gy = goals[index, 0] - px, goals[index, 1] - py
-            length = max(hypot(gx, gy), 1e-9)
-            headings[index, 0], headings[index, 1] = gx / length, gy / length
-            dx, dy = targets[index, 0] - px, targets[index, 1] - py
-            fronts[index] = -(px * dx + py * dy) / max(hypot(dx, dy), 1e-9)
-        else:
-            headings[index, 0] = headings[index, 1] = fronts[index] = 0.0
 
 
 @compile_numeric
@@ -507,85 +489,30 @@ def _recovery_goal(simulation: Simulation, entity: Entity) -> tuple[Point | None
     return None, HOLD_TOLERANCE
 
 
-def _track_progress(entity: Entity, target: Point, minimum: float) -> float:
-    """Count monotonic advance to an unchanged intent, including internal Hold return."""
-    point = entity.position
-    distance = hypot(target.x - point.x, target.y - point.y)
-    if entity.progress_target is not target and entity.progress_target != target:
-        entity.progress_target = target
-        entity.progress_distance = distance
-        # The first sample establishes the baseline and counts as one stationary tick.
-        entity.no_progress_ticks = 1
-        return distance
-    if entity.progress_distance is None or distance < entity.progress_distance - minimum:
-        entity.progress_distance = distance
-        entity.no_progress_ticks = 0
-    else:
-        entity.no_progress_ticks += 1
-    return distance
-
-
 def _advance_waypoints(
     simulation: Simulation, entities: list[Entity], obstacles: frozenset[Cell]
 ) -> None:
     """Pack starts and route offsets together, leaving endpoint checks to the grid."""
     workspace = simulation._movement_workspace
-    windows = workspace.waypoint_windows
-    queries = workspace.lookahead
-    pack = _LOOKAHEAD_QUERY.pack_into
-    blocked = simulation._movement_blocked
-    yield_ticks = simulation.NO_PROGRESS_YIELD_TICKS
-    eligible: list[Entity] = []
-    packed: list[bytes] = []
-    stop = 0
-    for entity in entities:
-        path = entity.path
-        if len(path) < 2:
-            continue
-        if (
-            len(path) == 2
-            and entity.state is UnitState.PATROLLING
-            and _patrol_lane_entry_pending(simulation, entity)
-        ):
-            continue
-        key = entity.entity_id
-        # Check the actual window, including in-place route edits and consumed prefixes.
-        window = path[1 : 1 + LOOKAHEAD_WAYPOINT_LIMIT]
-        cached = windows.get(key)
-        if cached is None or cached[0] != window:
-            cached = (
-                window,
-                _LOOKAHEAD_ROWS[len(window)].pack(
-                    *(value for point in window for value in (point.x, point.y))
-                ),
-            )
-            windows[key] = cached
-        point = entity.position
-        goal = entity.move_target or path[-1]
-        radius = (
-            collision_radius(entity.kind)
-            if key in blocked or entity.no_progress_ticks >= yield_ticks
-            else 0.0
-        )
-        start = stop
-        stop += len(window)
-        pack(
-            queries,
-            len(eligible) * _LOOKAHEAD_QUERY.size,
-            point.x,
-            point.y,
-            radius,
-            start,
-            stop,
-            goal.x,
-            goal.y,
-        )
-        eligible.append(entity)
-        packed.append(cached[1])
+    count = len(entities)
+    queries = workspace.lookahead[:count]
+    points = workspace.waypoints[: count * LOOKAHEAD_WAYPOINT_LIMIT]
+    eligible, used = _native.lookahead(
+        entities,
+        simulation._movement_blocked,
+        simulation.NO_PROGRESS_YIELD_TICKS,
+        UnitState.PATROLLING,
+        lambda entity: _patrol_lane_entry_pending(simulation, entity),
+        LOOKAHEAD_WAYPOINT_LIMIT,
+        workspace.floats["radii"][:count],
+        queries,
+        points,
+    )
     if not eligible:
         return
-    points = np.frombuffer(bytearray().join(packed), dtype=np.float64).reshape((-1, 2))
-    visible = simulation._routes.visible_waypoint_rows(queries[: len(eligible)], points, obstacles)
+    visible = simulation._routes.visible_waypoint_rows(
+        queries[: len(eligible)], points[:used], obstacles
+    )
     for entity, index in zip(eligible, visible.tolist(), strict=True):
         if index < 0:
             skip_crowded_waypoints(simulation, entity, obstacles)
@@ -601,8 +528,6 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
     if keys != workspace.keys:
         workspace.keys = keys
         workspace.movable = frozenset(keys)
-        for removed in workspace.waypoint_windows.keys() - workspace.movable:
-            del workspace.waypoint_windows[removed]
     if not keys:
         return
     obstacles = simulation._building_cells()
@@ -643,63 +568,32 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
     count = len(keys)
     workspace.ensure(count)
     yield_ticks = simulation.NO_PROGRESS_YIELD_TICKS
-    _advance_waypoints(simulation, entities, obstacles)
     workspace.refresh_profiles(entities, simulation.TICK_SECONDS)
+    _advance_waypoints(simulation, entities, obstacles)
     data = workspace.records[:count]
     pack_motion, pack_return = _MOTION_ROW.pack_into, _RETURN_ROW.pack_into
     stride = data.strides[0]
     recovery_ticks = workspace.integers["ticks"][:count]
     recovery_ticks.fill(-1)
-    min_progress = simulation.MIN_PROGRESS_DISTANCE
-    station_tolerance = simulation.DEFEND_STATION_TOLERANCE
-    has_formation = False
-    for index, entity in enumerate(entities):
-        if entity.formation_group is not None:
-            has_formation = True
+
+    def arrive(entity: Entity, reached: bool) -> None:
+        if not reached:
+            job = simulation.automations.get(simulation.assignments.get(entity.entity_id, ""))
+            if job is None or not isinstance(job.parameters, DefendParameters):
+                return
+        entity.path.pop(0)
+        if entity.path:
+            entity.progress_target = entity.progress_distance = None
+            entity.no_progress_ticks = 0
+        else:
+            _finish_path(simulation, entity)
+
+    def pack_hold(index: int, entity: Entity) -> Point | None:
         point = entity.position
         path = entity.path
-        if entity.contact_wait_ticks:
-            entity.contact_wait_ticks -= 1
-        if path:
-            entity.route_ticks += 1
-            distance = _track_progress(entity, path[0], min_progress)
-            arrived = distance <= 1e-9
-            if not arrived and len(path) == 1 and distance <= station_tolerance:
-                job = simulation.automations.get(simulation.assignments.get(entity.entity_id, ""))
-                arrived = job is not None and isinstance(job.parameters, DefendParameters)
-            if arrived:
-                path.pop(0)
-                if path:
-                    entity.progress_target = entity.progress_distance = None
-                    entity.no_progress_ticks = 0
-                else:
-                    _finish_path(simulation, entity)
         waypoint = path[0] if path else point
         stalled = entity.no_progress_ticks >= yield_ticks
         offset = index * stride
-        if entity.hold_anchor is None and not (
-            entity.defend_arrived and entity.state is UnitState.DEFENDING
-        ):
-            if entity.recovery_request_tick is not None or entity.recovery_released:
-                entity.clear_recovery_request()
-            if not path and entity.recovery_path:
-                entity.recovery_path.clear()
-            goal = entity.move_target or (path[-1] if path else point)
-            pack_motion(
-                data,
-                offset,
-                point.x,
-                point.y,
-                waypoint.x,
-                waypoint.y,
-                goal.x,
-                goal.y,
-                bool(path),
-                bool(path) and stalled,
-                entity.collision_pressure,
-                False,
-            )
-            continue
         target = waypoint if path else _hold_target(simulation, entity)
         recovery_goal, recovery_tolerance = _recovery_goal(simulation, entity)
         goal = entity.move_target or (entity.path[-1] if entity.path else recovery_goal or point)
@@ -734,10 +628,10 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
             # its station remains directly reachable. Dispatch/quiet waiting
             # must not turn that geometric return corridor into a wall.
             recovery_target = recovery_goal
+        track = None
         if entity.hold_anchor is not None and not entity.path:
             if pending_recovery:
-                entity.route_ticks += 1
-                _track_progress(entity, entity.hold_anchor, simulation.MIN_PROGRESS_DISTANCE)
+                track = entity.hold_anchor
             else:
                 reset_movement_liveness(entity)
         if entity.recovery_request_tick is not None:
@@ -773,6 +667,19 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
             recovery_tolerance,
             recovery_goal is not None,
         )
+        return track
+
+    has_formation = _native.motion(
+        entities,
+        data,
+        yield_ticks,
+        simulation.MIN_PROGRESS_DISTANCE,
+        simulation.DEFEND_STATION_TOLERANCE,
+        UnitState.DEFENDING,
+        arrive,
+        pack_hold,
+        hypot,
+    )
     floats = {key: value[:count] for key, value in workspace.floats.items()}
     booleans = {key: value[:count] for key, value in workspace.booleans.items()}
     integers = {key: value[:count] for key, value in workspace.integers.items()}
@@ -801,27 +708,13 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         formations.coordinate(simulation, entities, target_data, speeds, contact_cohorts)
     masses = floats["masses"]
     moving, stationary = booleans["moving"], booleans["stationary"]
-    # One stable front ordering for active routes and nearby resting bodies.
-    # Batch the arithmetic; IDs are already sorted and provide the last tie break.
-    routed = booleans["routed"]
-    headings = floats["headings"]
-    _motion_geometry(positions, target_data, goals, routed, headings, floats["fronts"])
-    # Preserve Python's ordered compensated sums and the existing axis/parity ties.
-    totals = [sum(np.abs(headings[routed, axis]).tolist()) for axis in (0, 1)]
-    axis = int(totals[1] > totals[0])
-    sign = 1.0 if sum(headings[routed, axis].tolist()) >= 0 else -1.0
-    priority = np.where(routed, headings[:, axis] >= 0, sign >= 0).astype(np.int64)
-    priority ^= simulation.tick % 2
-    # At a turn or merge, the front is measured along the segment being submitted,
-    # not a remote goal behind a wall. Keep group/parity/ID tie breaks unchanged.
-    fronts = np.where(
-        routed,
-        floats["fronts"],
-        -sign * positions[:, axis],
+    fronts, priority = floats["fronts"], integers["priority"]
+    axis, attempts = _native.movement_order(
+        positions, target_data, goals, booleans["routed"], simulation.tick % 2, fronts, priority
     )
     # Stable lexsort retains the existing ID order on exact ties.
     order = np.asarray(np.lexsort((fronts, priority)), dtype=np.int64)
-    simulation._movement_step_attempt_count += int(np.count_nonzero(routed))
+    simulation._movement_step_attempt_count += attempts
     work = workspace.integers["work"]
     work.fill(0)
     recovery_status = integers["status"]
@@ -871,26 +764,15 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         simulation.MIN_PROGRESS_DISTANCE,
     )
     repairs: list[Entity] = []
-    rows = feedback_indices[:submissions]
-    for index, mask, x, y in zip(
-        rows.tolist(),
-        feedback[:submissions].tolist(),
-        updated[rows, 0].tolist(),
-        updated[rows, 1].tolist(),
-        strict=True,
-    ):
-        entity = entities[index]
+
+    def move_cell(entity: Entity, candidate: Point) -> None:
+        simulation.occupancy.move(
+            entity.entity_id, footprint_cells(entity.kind, candidate), movable
+        )
+
+    def apply_effects(entity: Entity, mask: int) -> None:
         key = entity.entity_id
         pressed = mask & _PRESSED
-        if mask & _PRESSURE_CHANGED:
-            entity.collision_pressure = int(bool(pressed))
-        if mask & _CHANGED:
-            candidate = Point(x, y)
-            if mask & _CELL_CHANGED:
-                simulation.occupancy.move(key, footprint_cells(entity.kind, candidate), movable)
-            entity.position = candidate
-        if pressed:
-            entity.contact_wait_ticks = CONTACT_WAIT_TICKS
         if mask & _RECOVERY_FINISHED:
             entity.clear_recovery_request()
             if entity.hold_anchor is not None:
@@ -906,7 +788,7 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
                 if entity.hold_anchor is not None:
                     reset_movement_liveness(entity)
         if not entity.path:
-            continue
+            return
         stalled = entity.no_progress_ticks >= yield_ticks
         if pressed and stalled:
             simulation._movement_blocked.add(key)
@@ -941,12 +823,26 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
             if entity.formation_leg is None and simulation._routes.disc_segment(
                 entity.position, entity.path[0], obstacles, collision_radius(entity.kind)
             ):
-                continue
+                return
             if simulation._routes.claim_combat_route():
                 repairs.append(entity)
         if not entity.path:
             _finish_path(simulation, entity)
 
+    effects = _AT_WAYPOINT | _HAS_RECOVERY | _RECOVERY_FINISHED | _RECOVERY_BLOCKED
+    _native.submit(
+        entities,
+        updated,
+        feedback_indices[:submissions],
+        feedback[:submissions],
+        Point,
+        move_cell,
+        apply_effects,
+        CONTACT_WAIT_TICKS,
+        yield_ticks,
+        simulation._movement_blocked,
+        (_CHANGED, _CELL_CHANGED, _PRESSED, _PRESSURE_CHANGED, _PROGRESSED, effects),
+    )
     if repairs:
         _recover_paths(simulation, repairs, obstacles)
     workspace.tick = simulation.tick

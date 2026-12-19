@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import pygame
 import pytest
+from tests.army_scenarios import UNITS_PER_OWNER, battle_simulation
 from tests.performance.frame_pacing import RealFpsProbe, assert_real_fps
 
 from airts.contracts.commands import CreateDefendCommand, MoveCommand
@@ -14,7 +15,6 @@ from airts.presentation.app import AirtsApp
 from airts.presentation.metrics import PresentationMetrics
 from airts.presentation.opengl_renderer import OpenGLRenderer
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 DISPLAY_SIZE = (3840, 2160)
@@ -24,88 +24,6 @@ SAMPLE_FRAMES_PER_SECOND = 100
 MEASURED_SECONDS = 3
 MEASURED_FRAMES = SAMPLE_FRAMES_PER_SECOND * MEASURED_SECONDS
 SIMULATION_INTERVAL_FRAMES = SAMPLE_FRAMES_PER_SECOND // Simulation.TICKS_PER_SECOND
-UNITS_PER_OWNER = 500
-
-
-def _unit_kind(index: int) -> str:
-    """Return a stable 70/20/10 scout, light-tank, and heavy-tank mix."""
-
-    remainder = index % 10
-    if remainder < 7:
-        return EntityKind.SCOUT.value
-    if remainder < 9:
-        return EntityKind.LIGHT_TANK.value
-    return EntityKind.HEAVY_TANK.value
-
-
-def _battle_simulation() -> tuple[Simulation, tuple[str, ...], tuple[str, ...]]:
-    player_ids = tuple(f"player_{index:04d}" for index in range(UNITS_PER_OWNER))
-    enemy_ids = tuple(f"enemy_{index:04d}" for index in range(UNITS_PER_OWNER))
-    units = [
-        {
-            "id": entity_id,
-            "kind": _unit_kind(index),
-            "owner": "player",
-            "position": [8.5 + index % 25, 20.5 + index // 25],
-        }
-        for index, entity_id in enumerate(player_ids)
-    ] + [
-        {
-            "id": entity_id,
-            "kind": _unit_kind(index),
-            "owner": "enemy",
-            "position": [47.5 + index % 25, 20.5 + index // 25],
-        }
-        for index, entity_id in enumerate(enemy_ids)
-    ]
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": "sustained_complex_thousand_unit_battle",
-                "name": "Sustained Complex Thousand Unit Battle",
-                "width": 80,
-                "height": 60,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [
-                        [0, 14, 80, 4, "road"],
-                        [0, 42, 80, 4, "road"],
-                        [37, 0, 6, 18, "forest"],
-                        [37, 42, 6, 18, "forest"],
-                    ],
-                },
-                "entities": units
-                + [
-                    {
-                        "id": "player_factory",
-                        "kind": "factory",
-                        "owner": "player",
-                        "position": [2, 4],
-                    },
-                    {
-                        "id": "player_repair_hub",
-                        "kind": "repair_hub",
-                        "owner": "player",
-                        "position": [2, 50],
-                    },
-                    {
-                        "id": "enemy_factory",
-                        "kind": "factory",
-                        "owner": "enemy",
-                        "position": [74, 4],
-                    },
-                    {
-                        "id": "enemy_repair_hub",
-                        "kind": "repair_hub",
-                        "owner": "enemy",
-                        "position": [74, 50],
-                    },
-                ],
-            }
-        ),
-        random_seed=211,
-    )
-    return simulation, player_ids, enemy_ids
 
 
 def _battle_app(simulation: Simulation, player_ids: tuple[str, ...]) -> AirtsApp:
@@ -127,7 +45,7 @@ def test_sustained_complex_battle_meets_80_real_fps_budget(
 ) -> None:
     """Keep the full battle workload; enforce 80 Real FPS and report the 100 FPS goal."""
 
-    simulation, player_ids, enemy_ids = _battle_simulation()
+    simulation, player_ids, enemy_ids = battle_simulation()
     assert {simulation.entities[item].owner_id for item in player_ids + enemy_ids} == {
         "player",
         "enemy",

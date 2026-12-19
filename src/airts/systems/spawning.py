@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from math import floor
 from typing import TYPE_CHECKING
 
@@ -12,57 +13,62 @@ from airts.world.map import Cell
 from airts.world.units.catalog import EntityKind
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from airts.simulation import Simulation
 
 
-_MAX_MOBILE_RADIUS = max(collision_radius(kind) for kind in EntityKind if kind.profile.movable)
+_RADII = {kind: collision_radius(kind) for kind in EntityKind if kind.profile.movable}
+_MAX_MOBILE_RADIUS = max(_RADII.values())
+
+
+@lru_cache(maxsize=1024)
+def _neighborhoods(
+    cells: tuple[Cell, ...], reach: float
+) -> tuple[tuple[Cell, tuple[Cell, ...]], ...]:
+    # Only geometry is immutable. Out-of-map cells have no occupants.
+    choices = []
+    for cell in cells:
+        x, y = cell[0] + 0.5, cell[1] + 0.5
+        neighbors = tuple(
+            (bx, by)
+            for by in range(floor(y - reach), floor(y + reach) + 1)
+            for bx in range(floor(x - reach), floor(x + reach) + 1)
+        )
+        choices.append((cell, neighbors))
+    return tuple(choices)
+
+
+def _check_exits(
+    simulation: Simulation, cells: tuple[Cell, ...], kind: EntityKind, *, first_only: bool
+) -> tuple[Cell | None, list[Entity]]:
+    radius = collision_radius(kind)
+    choices = _neighborhoods(cells, radius + _MAX_MOBILE_RADIUS)
+    obstacles = simulation._routes.obstacle_mask(simulation._building_cells())
+    selected, blockers, checks = simulation.occupancy.spawn_blockers(
+        simulation.entities, _RADII, choices, obstacles, radius, first_only
+    )
+    simulation._collision_pair_check_count += checks
+    return selected, blockers
 
 
 def spawn_cell_available(simulation: Simulation, cell: Cell, kind: EntityKind) -> bool:
-    """Certify a cell-centered spawn against authoritative nearby mobile discs."""
-
-    blockers = spawn_cell_blockers(simulation, cell, kind)
-    return blockers is not None and next(blockers, None) is None
+    selected, _ = _check_exits(simulation, (cell,), kind, first_only=True)
+    return selected is not None
 
 
 def spawn_cell_blockers(
     simulation: Simulation, cell: Cell, kind: EntityKind
-) -> Iterator[Entity] | None:
-    """Return mobile blockers for a usable exit, or None for a static obstruction."""
-    if not simulation.game_map.is_cell_passable(cell):
-        return None
-    occupants = simulation.occupancy.occupants(cell)
-    if any(not simulation.entities[key].is_movable for key in occupants):
-        return None
-    return _mobile_blockers(simulation, cell, kind)
-
-
-def _mobile_blockers(simulation: Simulation, cell: Cell, kind: EntityKind) -> Iterator[Entity]:
-    point = Point(cell[0] + 0.5, cell[1] + 0.5)
-    radius = collision_radius(kind)
-    reach = radius + _MAX_MOBILE_RADIUS
-    nearby_ids = simulation.occupancy.occupants_in(
-        floor(point.x - reach),
-        floor(point.y - reach),
-        floor(point.x + reach) + 1,
-        floor(point.y + reach) + 1,
-    )
-    for entity_id in sorted(nearby_ids):
-        entity = simulation.entities[entity_id]
-        if not entity.is_movable:
-            continue
-        simulation._collision_pair_check_count += 1
-        contact = radius + collision_radius(entity.kind)
-        dx = point.x - entity.position.x
-        dy = point.y - entity.position.y
-        if dx * dx + dy * dy < contact * contact - 1e-12:
-            yield entity
+) -> list[Entity] | None:
+    """Return ID-ordered mobile blockers, or None for a static obstruction."""
+    selected, blockers = _check_exits(simulation, (cell,), kind, first_only=False)
+    return blockers if selected is not None else None
 
 
 def factory_exit_cells(source: Entity) -> tuple[Cell, ...]:
-    occupied = source.occupied_cells
+    return _exit_cells(source.occupied_cells)
+
+
+@lru_cache(maxsize=1024)
+def _exit_cells(occupied: frozenset[Cell]) -> tuple[Cell, ...]:
     candidates: set[Cell] = set()
     for x, y in occupied:
         candidates.update({(x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)})
@@ -70,7 +76,5 @@ def factory_exit_cells(source: Entity) -> tuple[Cell, ...]:
 
 
 def find_spawn_point(simulation: Simulation, source: Entity, kind: EntityKind) -> Point | None:
-    for cell in factory_exit_cells(source):
-        if spawn_cell_available(simulation, cell, kind):
-            return Point(cell[0] + 0.5, cell[1] + 0.5)
-    return None
+    cell, _ = _check_exits(simulation, factory_exit_cells(source), kind, first_only=True)
+    return Point(cell[0] + 0.5, cell[1] + 0.5) if cell is not None else None

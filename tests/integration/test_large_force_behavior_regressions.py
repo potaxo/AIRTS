@@ -6,6 +6,7 @@ from statistics import median
 
 import pytest
 from tests.integration.scenarios import growing_factory_simulation
+from tests.maps import placement, scenario_map
 
 from airts.contracts.automations import DefendParameters, ProductionParameters
 from airts.contracts.commands import (
@@ -18,7 +19,6 @@ from airts.contracts.commands import (
 from airts.contracts.spatial import Point, rectangle_region
 from airts.simulation import Simulation
 from airts.world.entities import Entity, UnitState
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -43,23 +43,14 @@ def _station_distances(simulation: Simulation, parameters: DefendParameters) -> 
 def _same_direction_heavy_force() -> tuple[Simulation, tuple[str, ...]]:
     entity_ids = tuple(f"heavy_{index:03d}" for index in range(140))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "same_direction_identity_stability",
-                "name": "Same-direction identity stability",
-                "width": 80,
-                "height": 40,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "heavy_tank",
-                        "owner": "player",
-                        "position": [5.5 + index % 14, 12.5 + index // 14],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
+        scenario_map(
+            "same_direction_identity_stability",
+            "Same-direction identity stability",
+            (80, 40),
+            [
+                placement(entity_id, "heavy_tank", 5.5 + index % 14, 12.5 + index // 14)
+                for index, entity_id in enumerate(entity_ids)
+            ],
         ),
         random_seed=101,
     )
@@ -138,23 +129,15 @@ def test_large_defend_order_keeps_making_progress_through_the_bridge() -> None:
 
     entity_ids = tuple(f"scout_{index:03d}" for index in range(307))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "large_defend_bridge_progress",
-                "name": "Large defend bridge progress",
-                "width": 64,
-                "height": 64,
-                "terrain": _river_terrain(),
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [40.5 + index % 18, 22.5 + index // 18],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
+        scenario_map(
+            "large_defend_bridge_progress",
+            "Large defend bridge progress",
+            (64, 64),
+            [
+                placement(entity_id, "scout", 40.5 + index % 18, 22.5 + index // 18)
+                for index, entity_id in enumerate(entity_ids)
+            ],
+            terrain=_river_terrain(),
         ),
         random_seed=103,
     )
@@ -194,34 +177,21 @@ def test_overlapping_manual_defend_orders_share_collision_safe_area_stations() -
     first_ids = tuple(f"first_{index:03d}" for index in range(80))
     second_ids = tuple(f"second_{index:03d}" for index in range(80))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "shared_manual_defense",
-                "name": "Shared manual defense",
-                "width": 64,
-                "height": 64,
-                "terrain": _river_terrain(),
-                "entities": [
-                    *(
-                        {
-                            "id": entity_id,
-                            "kind": "scout",
-                            "owner": "player",
-                            "position": [5.5 + index % 10, 10.5 + index // 10],
-                        }
-                        for index, entity_id in enumerate(first_ids)
-                    ),
-                    *(
-                        {
-                            "id": entity_id,
-                            "kind": "scout",
-                            "owner": "player",
-                            "position": [42.5 + index % 10, 22.5 + index // 10],
-                        }
-                        for index, entity_id in enumerate(second_ids)
-                    ),
-                ],
-            }
+        scenario_map(
+            "shared_manual_defense",
+            "Shared manual defense",
+            (64, 64),
+            [
+                *(
+                    placement(entity_id, "scout", 5.5 + index % 10, 10.5 + index // 10)
+                    for index, entity_id in enumerate(first_ids)
+                ),
+                *(
+                    placement(entity_id, "scout", 42.5 + index % 10, 22.5 + index // 10)
+                    for index, entity_id in enumerate(second_ids)
+                ),
+            ],
+            terrain=_river_terrain(),
         ),
         random_seed=105,
     )
@@ -279,23 +249,12 @@ def test_multiple_factories_share_one_collision_safe_defense_formation() -> None
     """Factories reinforcing one area must not allocate duplicate independent stations."""
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "factory_defense_group_shape",
-                "name": "Factory defense group shape",
-                "width": 64,
-                "height": 64,
-                "terrain": _river_terrain(),
-                "entities": [
-                    {
-                        "id": f"factory_{index}",
-                        "kind": "factory",
-                        "owner": "player",
-                        "position": [5 + index * 6, 42],
-                    }
-                    for index in range(4)
-                ],
-            }
+        scenario_map(
+            "factory_defense_group_shape",
+            "Factory defense group shape",
+            (64, 64),
+            [placement(f"factory_{index}", "factory", 5 + index * 6, 42) for index in range(4)],
+            terrain=_river_terrain(),
         ),
         random_seed=107,
     )
@@ -380,34 +339,20 @@ def test_continuous_factory_reinforcements_preserve_existing_defend_stations() -
 
     defender_ids = tuple(f"defender_{index:03d}" for index in range(296))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "stable_factory_reinforcements",
-                "name": "Stable factory reinforcements",
-                "width": 80,
-                "height": 64,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    *(
-                        {
-                            "id": entity_id,
-                            "kind": "scout",
-                            "owner": "player",
-                            "position": [3.5 + index % 20, 5.5 + index // 20],
-                        }
-                        for index, entity_id in enumerate(defender_ids)
-                    ),
-                    *(
-                        {
-                            "id": f"factory_{index}",
-                            "kind": "factory",
-                            "owner": "player",
-                            "position": [3 + index * 6, 50],
-                        }
-                        for index in range(4)
-                    ),
-                ],
-            }
+        scenario_map(
+            "stable_factory_reinforcements",
+            "Stable factory reinforcements",
+            (80, 64),
+            [
+                *(
+                    placement(entity_id, "scout", 3.5 + index % 20, 5.5 + index // 20)
+                    for index, entity_id in enumerate(defender_ids)
+                ),
+                *(
+                    placement(f"factory_{index}", "factory", 3 + index * 6, 50)
+                    for index in range(4)
+                ),
+            ],
         ),
         random_seed=113,
     )
@@ -483,37 +428,18 @@ def test_large_force_never_moves_an_idle_friendly_through_a_factory() -> None:
     mover_ids = tuple(f"mover_{index:03d}" for index in range(160))
     idle_start = Point(10.947213595499958, 43.27639320225002)
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "idle_factory_collision_regression",
-                "name": "Idle factory collision regression",
-                "width": 100,
-                "height": 64,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "factory",
-                        "kind": "factory",
-                        "owner": "player",
-                        "position": [11, 43],
-                    },
-                    {
-                        "id": "idle_victim",
-                        "kind": "scout",
-                        "owner": "player",
-                        "position": [idle_start.x, idle_start.y],
-                    },
-                    *(
-                        {
-                            "id": entity_id,
-                            "kind": "scout",
-                            "owner": "player",
-                            "position": [20.5 + index % 40, 2.5 + index // 40],
-                        }
-                        for index, entity_id in enumerate(mover_ids)
-                    ),
-                ],
-            }
+        scenario_map(
+            "idle_factory_collision_regression",
+            "Idle factory collision regression",
+            (100, 64),
+            [
+                placement("factory", "factory", 11, 43),
+                placement("idle_victim", "scout", idle_start.x, idle_start.y),
+                *(
+                    placement(entity_id, "scout", 20.5 + index % 40, 2.5 + index // 40)
+                    for index, entity_id in enumerate(mover_ids)
+                ),
+            ],
         ),
         random_seed=127,
     )
@@ -557,16 +483,7 @@ def test_large_force_passes_held_group_with_bounded_motion_and_anchor_recovery()
         for index, entity_id in enumerate(holder_ids)
     )
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "held_group_bypass",
-                "name": "Held group bypass",
-                "width": 72,
-                "height": 60,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": entities,
-            }
-        ),
+        scenario_map("held_group_bypass", "Held group bypass", (72, 60), entities),
         random_seed=109,
     )
     holder_starts = {entity_id: simulation.entities[entity_id].position for entity_id in holder_ids}
@@ -675,24 +592,20 @@ def test_growing_factory_army_keeps_crossing_and_accepts_a_new_move(enemies: boo
 def test_large_move_near_map_edge_skips_an_out_of_bounds_staging_leg() -> None:
     ids = tuple(f"unit_{index:03d}" for index in range(132))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "edge_staging",
-                "name": "Army staging near map edge",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": key,
-                        "kind": "light_tank",
-                        "position": [63.5, 10.5]
-                        if index == 131
-                        else [2.5 + index % 44, 4.5 + index // 44],
-                    }
-                    for index, key in enumerate(ids)
-                ],
-            }
+        scenario_map(
+            "edge_staging",
+            "Army staging near map edge",
+            (64, 32),
+            [
+                {
+                    "id": key,
+                    "kind": "light_tank",
+                    "position": [63.5, 10.5]
+                    if index == 131
+                    else [2.5 + index % 44, 4.5 + index // 44],
+                }
+                for index, key in enumerate(ids)
+            ],
         )
     )
     assert simulation.execute(MoveCommand(ids, Point(50.5, 20.5))).accepted
@@ -706,24 +619,18 @@ def test_large_move_near_map_edge_skips_an_out_of_bounds_staging_leg() -> None:
 
 def test_dense_continuous_packing_preserves_order_and_physical_clearance() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "full_traffic",
-                "name": "Dense continuous packing",
-                "width": 13,
-                "height": 13,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": f"unit_{index:03d}",
-                        "kind": "scout",
-                        "position": [0.1, 0.1]
-                        if index == 0
-                        else [index % 13 + 0.5, index // 13 + 0.5],
-                    }
-                    for index in range(169)
-                ],
-            }
+        scenario_map(
+            "full_traffic",
+            "Dense continuous packing",
+            (13, 13),
+            [
+                {
+                    "id": f"unit_{index:03d}",
+                    "kind": "scout",
+                    "position": [0.1, 0.1] if index == 0 else [index % 13 + 0.5, index // 13 + 0.5],
+                }
+                for index in range(169)
+            ],
         )
     )
     # Valid continuous disc packing can contain more units than the discrete traffic grid.

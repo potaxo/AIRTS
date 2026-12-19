@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pygame
 import pytest
 from tests.integration.opponent_scenarios import opening_army, opponent_scenario
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import PersistenceError, capture_save, load_simulation_data
 from airts.adapters.replay import capture_replay, run_replay
@@ -38,29 +39,25 @@ from airts.simulation import Simulation
 from airts.systems.opponent_ai import engagement_margin, force_strength
 from airts.systems.repair_positions import service_points
 from airts.world.entities import Entity, Projectile, UnitState
-from airts.world.map import footprint_cells, load_map_data
+from airts.world.map import footprint_cells
 from airts.world.units import catalog
 from airts.world.units.catalog import EntityKind
 
 
 def world() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "building_orders",
-                "name": "Building orders",
-                "width": 48,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "builder", "kind": "builder", "position": [2.5, 4.5]},
-                    {"id": "builder2", "kind": "builder", "position": [3.5, 4.5]},
-                    {"id": "factory", "kind": "factory", "position": [12, 10]},
-                    {"id": "hub", "kind": "repair_hub", "position": [22, 12]},
-                    {"id": "a", "kind": "light_tank", "position": [32.5, 12.5]},
-                    {"id": "b", "kind": "heavy_tank", "position": [32.5, 14.5]},
-                ],
-            }
+        scenario_map(
+            "building_orders",
+            "Building orders",
+            (48, 32),
+            [
+                placement("builder", "builder", 2.5, 4.5),
+                placement("builder2", "builder", 3.5, 4.5),
+                placement("factory", "factory", 12, 10),
+                placement("hub", "repair_hub", 22, 12),
+                placement("a", "light_tank", 32.5, 12.5),
+                placement("b", "heavy_tank", 32.5, 14.5),
+            ],
         )
     )
 
@@ -348,19 +345,15 @@ def test_reclaim_removed_target_refunds_nothing_and_invalid_save_is_rejected(rem
 
 def test_reclaim_respects_ownership_and_starting_building_has_zero_refund() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "starting_building_reclaim",
-                "name": "Starting building reclaim",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "builder", "kind": "builder", "position": [2.5, 4.5]},
-                    {"id": "center", "kind": "command_center", "position": [4, 5]},
-                    {"id": "factory", "kind": "factory", "owner": "enemy", "position": [12, 10]},
-                ],
-            }
+        scenario_map(
+            "starting_building_reclaim",
+            "Starting building reclaim",
+            (24, 16),
+            [
+                placement("builder", "builder", 2.5, 4.5),
+                placement("center", "command_center", 4, 5),
+                placement("factory", "factory", 12, 10, owner="enemy"),
+            ],
         )
     )
     rejected = simulation.execute(ReclaimBuildingCommand(("builder",), "factory"))
@@ -432,25 +425,16 @@ def test_reclaim_drains_health_without_early_refund_and_restores_work_in_progres
 
 def test_factory_produces_artillery_and_turret_is_stationary_armed_only_when_complete() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "weapons",
-                "name": "Weapons",
-                "width": 48,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "factory", "kind": "factory", "position": [2, 2]},
-                    {"id": "gun", "kind": "turret", "position": [20, 10]},
-                    {"id": "artillery", "kind": "artillery", "position": [18.5, 15.5]},
-                    {
-                        "id": "enemy",
-                        "kind": "command_center",
-                        "owner": "enemy",
-                        "position": [26, 10],
-                    },
-                ],
-            }
+        scenario_map(
+            "weapons",
+            "Weapons",
+            (48, 32),
+            [
+                placement("factory", "factory", 2, 2),
+                placement("gun", "turret", 20, 10),
+                placement("artillery", "artillery", 18.5, 15.5),
+                placement("enemy", "command_center", 26, 10, owner="enemy"),
+            ],
         )
     )
     gun = simulation.entities["gun"]

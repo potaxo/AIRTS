@@ -5,11 +5,25 @@ from __future__ import annotations
 from dataclasses import replace
 from math import ceil, sqrt
 
+from tests.maps import placement, scenario_map
+
+from airts.adapters.persistence import MATCH_SAVE_SCHEMA, SAVE_SCHEMA
 from airts.contracts.commands import CreateProductionCommand
 from airts.contracts.spatial import Point, rectangle_region
 from airts.simulation import Simulation
-from airts.world.map import EntitySpec, GameMap, load_example_map, load_map_data
+from airts.world.map import EntitySpec, GameMap, load_example_map
 from airts.world.units.catalog import EntityKind
+
+
+def save_document(
+    world: Simulation, *, state: dict[str, object] | None = None
+) -> dict[str, object]:
+    """Build current-format input, optionally with deliberately altered state."""
+    return {
+        "schema": MATCH_SAVE_SCHEMA if world.game_map.match_slots else SAVE_SCHEMA,
+        "map": world.game_map.to_dict(),
+        "state": world.export_state() if state is None else state,
+    }
 
 
 def gated_attack_simulation(
@@ -26,22 +40,19 @@ def gated_attack_simulation(
     ]
     return (
         Simulation(
-            load_map_data(
-                {
-                    "id": "gated_attack",
-                    "name": "Gated attack",
-                    "width": 40,
-                    "height": 20,
-                    "terrain": {
-                        "default": "grass",
-                        "rectangles": [[20, 0, 1, 8, "water"], [20, 12, 1, 8, "water"]],
-                    },
-                    "entities": entities
-                    + [
-                        {"id": "gate", "kind": "factory", "position": [20, 8]},
-                        {"id": "target", "kind": "factory", "owner": "enemy", "position": [32, 8]},
-                    ],
-                }
+            scenario_map(
+                "gated_attack",
+                "Gated attack",
+                (40, 20),
+                entities
+                + [
+                    placement("gate", "factory", 20, 8),
+                    placement("target", "factory", 32, 8, owner="enemy"),
+                ],
+                terrain={
+                    "default": "grass",
+                    "rectangles": [[20, 0, 1, 8, "water"], [20, 12, 1, 8, "water"]],
+                },
             )
         ),
         blocked,
@@ -65,22 +76,14 @@ def injected_overlap_simulation(
     rows = ceil(unit_count / columns)
     entity_ids = tuple(f"scout_{index:04d}" for index in range(unit_count))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": f"injected_overlap_{unit_count}_{spacing_ratio}",
-                "name": "Injected overlap recovery",
-                "width": 96,
-                "height": 96,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "scout",
-                        "position": [3.5 + index % columns, 3.5 + index // columns],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
+        scenario_map(
+            f"injected_overlap_{unit_count}_{spacing_ratio}",
+            "Injected overlap recovery",
+            (96, 96),
+            [
+                placement(entity_id, "scout", 3.5 + index % columns, 3.5 + index // columns)
+                for index, entity_id in enumerate(entity_ids)
+            ],
         ),
         random_seed=191,
     )
@@ -109,93 +112,74 @@ def injected_overlap_simulation(
 def hold_contact_simulation() -> Simulation:
     """A single-file throat opens into enough space for contact yielding and return."""
     return Simulation(
-        load_map_data(
-            {
-                "id": "hold_contact",
-                "name": "Hold contact and recovery",
-                "width": 20,
-                "height": 12,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [[0, 0, 7, 5, "rock"], [0, 6, 7, 6, "rock"]],
-                },
-                "entities": [
-                    {"id": "holder", "kind": "scout", "position": [5.5, 5.5]},
-                    {"id": "mover", "kind": "scout", "position": [4.5, 5.5]},
-                ],
-            }
+        scenario_map(
+            "hold_contact",
+            "Hold contact and recovery",
+            (20, 12),
+            [
+                placement("holder", "scout", 5.5, 5.5),
+                placement("mover", "scout", 4.5, 5.5),
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": [[0, 0, 7, 5, "rock"], [0, 6, 7, 6, "rock"]],
+            },
         ),
         random_seed=113,
     )
 
 
 def runtime_map() -> GameMap:
-    return load_map_data(
-        {
-            "id": "runtime",
-            "name": "Runtime",
-            "width": 24,
-            "height": 16,
-            "terrain": {"default": "grass", "rectangles": []},
-            "entities": [
-                {"id": "unit_01", "kind": "scout", "position": [1.5, 2.5]},
-                {"id": "unit_02", "kind": "light_tank", "position": [1.5, 4.5]},
-                {"id": "unit_03", "kind": "heavy_tank", "position": [1.5, 6.5]},
-                {"id": "factory", "kind": "factory", "position": [7, 8]},
-                {"id": "repair", "kind": "repair_hub", "position": [4, 9]},
-                {"id": "command", "kind": "command_center", "position": [15, 8]},
-            ],
-        }
+    return scenario_map(
+        "runtime",
+        "Runtime",
+        (24, 16),
+        [
+            placement("unit_01", "scout", 1.5, 2.5),
+            placement("unit_02", "light_tank", 1.5, 4.5),
+            placement("unit_03", "heavy_tank", 1.5, 6.5),
+            placement("factory", "factory", 7, 8),
+            placement("repair", "repair_hub", 4, 9),
+            placement("command", "command_center", 15, 8),
+        ],
     )
 
 
 def economy_combat_simulation() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "phase5_test",
-                "name": "Phase 5 Test",
-                "width": 16,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "tank", "kind": "light_tank", "owner": "player", "position": [2.5, 2.5]},
-                    {"id": "enemy", "kind": "scout", "owner": "enemy", "position": [4.5, 2.5]},
-                    {"id": "factory", "kind": "factory", "owner": "player", "position": [2, 8]},
-                    {"id": "repair", "kind": "repair_hub", "owner": "player", "position": [8, 8]},
-                    {
-                        "id": "generator",
-                        "kind": "resource_generator",
-                        "owner": "player",
-                        "position": [12, 9],
-                    },
-                ],
-            }
+        scenario_map(
+            "phase5_test",
+            "Phase 5 Test",
+            (16, 16),
+            [
+                placement("tank", "light_tank", 2.5, 2.5),
+                placement("enemy", "scout", 4.5, 2.5, owner="enemy"),
+                placement("factory", "factory", 2, 8),
+                placement("repair", "repair_hub", 8, 8),
+                placement("generator", "resource_generator", 12, 9),
+            ],
         ),
         random_seed=41,
     )
 
 
 def builder_factory_simulation() -> Simulation:
-    game_map = load_map_data(
-        {
-            "id": "builder_factory_milestone",
-            "name": "Builder and factory test map",
-            "width": 24,
-            "height": 24,
-            "terrain": {
-                "default": "grass",
-                "rectangles": [[20, 20, 2, 2, "water"]],
-            },
-            "entities": [
-                {"id": "factory", "kind": "factory", "position": [1, 1]},
-                {"id": "factory_2", "kind": "factory", "position": [17, 1]},
-                {"id": "builder", "kind": "builder", "position": [8.5, 8.5]},
-                {"id": "builder_2", "kind": "builder", "position": [9.5, 8.5]},
-                {"id": "scout", "kind": "scout", "position": [10.5, 8.5]},
-                {"id": "tank", "kind": "light_tank", "position": [11.5, 8.5]},
-            ],
-        }
+    game_map = scenario_map(
+        "builder_factory_milestone",
+        "Builder and factory test map",
+        (24, 24),
+        [
+            placement("factory", "factory", 1, 1),
+            placement("factory_2", "factory", 17, 1),
+            placement("builder", "builder", 8.5, 8.5),
+            placement("builder_2", "builder", 9.5, 8.5),
+            placement("scout", "scout", 10.5, 8.5),
+            placement("tank", "light_tank", 11.5, 8.5),
+        ],
+        terrain={
+            "default": "grass",
+            "rectangles": [[20, 20, 2, 2, "water"]],
+        },
     )
     simulation = Simulation(game_map)
     simulation.resources["player"] = 10_000
@@ -204,26 +188,17 @@ def builder_factory_simulation() -> Simulation:
 
 def interaction_simulation() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "interaction",
-                "name": "Interaction",
-                "width": 16,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "unit", "kind": "scout", "owner": "player", "position": [2.5, 2.5]},
-                    {"id": "tank", "kind": "light_tank", "owner": "player", "position": [4.5, 2.5]},
-                    {"id": "factory", "kind": "factory", "owner": "player", "position": [3, 3]},
-                    {"id": "enemy", "kind": "scout", "owner": "enemy", "position": [12.5, 12.5]},
-                    {
-                        "id": "generator",
-                        "kind": "resource_generator",
-                        "owner": "player",
-                        "position": [10, 3],
-                    },
-                ],
-            }
+        scenario_map(
+            "interaction",
+            "Interaction",
+            (16, 16),
+            [
+                placement("unit", "scout", 2.5, 2.5),
+                placement("tank", "light_tank", 4.5, 2.5),
+                placement("factory", "factory", 3, 3),
+                placement("enemy", "scout", 12.5, 12.5, owner="enemy"),
+                placement("generator", "resource_generator", 10, 3),
+            ],
         ),
         random_seed=7,
     )

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from tests.integration.recovery_checks import RecoveryChecks
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import PersistenceError, load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -32,7 +33,6 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.simulation import Simulation
 from airts.systems.automation_execution import AutomationQueries
 from airts.world.entities import UnitState
-from airts.world.map import load_map_data
 
 
 def patrol_simulation(
@@ -43,29 +43,15 @@ def patrol_simulation(
     building_owner: str = "player",
 ) -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "patrol_encounters",
-                "name": "Patrol encounters",
-                "width": 50,
-                "height": 30,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "unit", "kind": kind, "owner": "player", "position": [4.5, 4.5]},
-                    {
-                        "id": "enemy",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [enemy_x, 4.5],
-                    },
-                    {
-                        "id": "building",
-                        "kind": building_kind,
-                        "owner": building_owner,
-                        "position": [12, 8],
-                    },
-                ],
-            }
+        scenario_map(
+            "patrol_encounters",
+            "Patrol encounters",
+            (50, 30),
+            [
+                placement("unit", kind, 4.5, 4.5),
+                placement("enemy", "builder", enemy_x, 4.5, owner="enemy"),
+                placement("building", building_kind, 12, 8, owner=building_owner),
+            ],
         )
     )
 
@@ -86,20 +72,15 @@ def obstructed_patrol(
     elif obstacle == "occupied":
         entities.append({"id": "obstacle", "kind": "heavy_tank", "position": [24.5, 15.5]})
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "obstructed_patrol",
-                "name": "Obstructed patrol",
-                "width": 60,
-                "height": 32,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [[24, 15, 1, 1, obstacle]]
-                    if obstacle in {"rock", "water"}
-                    else [],
-                },
-                "entities": entities,
-            }
+        scenario_map(
+            "obstructed_patrol",
+            "Obstructed patrol",
+            (60, 32),
+            entities,
+            terrain={
+                "default": "grass",
+                "rectangles": [[24, 15, 1, 1, obstacle]] if obstacle in {"rock", "water"} else [],
+            },
         )
     )
     if obstacle == "occupied":
@@ -198,15 +179,12 @@ def test_patrol_rejects_unreachable_regions_without_taking_control() -> None:
     assert not simulation.execute(CreatePatrolCommand(ids, route)).accepted
     assert not simulation.assignments
     isolated = Simulation(
-        load_map_data(
-            {
-                "id": "isolated_patrol",
-                "name": "Isolated patrol",
-                "width": 32,
-                "height": 20,
-                "terrain": {"default": "grass", "rectangles": [[14, 0, 3, 20, "water"]]},
-                "entities": [{"id": "unit", "kind": "scout", "position": [4.5, 10.5]}],
-            }
+        scenario_map(
+            "isolated_patrol",
+            "Isolated patrol",
+            (32, 20),
+            [placement("unit", "scout", 4.5, 10.5)],
+            terrain={"default": "grass", "rectangles": [[14, 0, 3, 20, "water"]]},
         )
     )
     rejected = isolated.execute(
@@ -219,21 +197,18 @@ def test_patrol_rejects_unreachable_regions_without_taking_control() -> None:
 @pytest.mark.parametrize("narrow", [False, True], ids=["open", "one-cell-corridor"])
 def test_line_patrol_uses_two_sides_when_the_terrain_allows_it(narrow: bool) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "patrol_lanes",
-                "name": "Patrol lanes",
-                "width": 30,
-                "height": 16,
-                "terrain": {
-                    "default": "water" if narrow else "grass",
-                    "rectangles": [[0, 8, 30, 1, "grass"]] if narrow else [],
-                },
-                "entities": [
-                    {"id": "west", "kind": "scout", "position": [8.5, 8.5]},
-                    {"id": "east", "kind": "scout", "position": [20.5, 8.5]},
-                ],
-            }
+        scenario_map(
+            "patrol_lanes",
+            "Patrol lanes",
+            (30, 16),
+            [
+                placement("west", "scout", 8.5, 8.5),
+                placement("east", "scout", 20.5, 8.5),
+            ],
+            terrain={
+                "default": "water" if narrow else "grass",
+                "rectangles": [[0, 8, 30, 1, "grass"]] if narrow else [],
+            },
         )
     )
     route = PolylineTarget((Point(4.5, 8.5), Point(24.5, 8.5)))
@@ -266,22 +241,14 @@ def test_small_crowded_patrol_keeps_turning_without_requiring_exact_endpoint_arr
     count: int,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "crowded_small_patrol",
-                "name": "Crowded small patrol",
-                "width": 50,
-                "height": 35,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"unit_{i:03d}",
-                        "kind": "scout",
-                        "position": [4.5 + i % 12 * 1.5, 4.5 + i // 12 * 1.5],
-                    }
-                    for i in range(count)
-                ],
-            }
+        scenario_map(
+            "crowded_small_patrol",
+            "Crowded small patrol",
+            (50, 35),
+            [
+                placement(f"unit_{i:03d}", "scout", 4.5 + i % 12 * 1.5, 4.5 + i // 12 * 1.5)
+                for i in range(count)
+            ],
         )
     )
     ids = tuple(simulation.entities)
@@ -385,19 +352,12 @@ def test_patrol_does_not_acquire_enemies_outside_vision_or_leash() -> None:
 def test_patrol_reactions_cover_members_deferred_by_route_budget() -> None:
     ids = tuple(f"scout_{index:02}" for index in range(40))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "group_patrol_encounter",
-                "name": "Group patrol encounter",
-                "width": 50,
-                "height": 30,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": key, "kind": "scout", "position": [6.5 + i % 5, 5.5 + i // 5]}
-                    for i, key in enumerate(ids)
-                ]
-                + [{"id": "enemy", "kind": "builder", "owner": "enemy", "position": [11.5, 9.5]}],
-            }
+        scenario_map(
+            "group_patrol_encounter",
+            "Group patrol encounter",
+            (50, 30),
+            [placement(key, "scout", 6.5 + i % 5, 5.5 + i // 5) for i, key in enumerate(ids)]
+            + [placement("enemy", "builder", 11.5, 9.5, owner="enemy")],
         )
     )
     assert simulation.execute(
@@ -536,23 +496,20 @@ def test_patrol_broadphase_and_shared_queries_match_exhaustive_target_selection(
     target: SpatialTarget,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "query_geometry",
-                "name": "Query geometry",
-                "width": 120,
-                "height": 120,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"enemy_{i:03}",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [2.5 + (i % 20) * 5, 2.5 + (i // 20) * 5],
-                    }
-                    for i in range(400)
-                ],
-            }
+        scenario_map(
+            "query_geometry",
+            "Query geometry",
+            (120, 120),
+            [
+                placement(
+                    f"enemy_{i:03}",
+                    "builder",
+                    2.5 + (i % 20) * 5,
+                    2.5 + (i // 20) * 5,
+                    owner="enemy",
+                )
+                for i in range(400)
+            ],
         )
     )
     queries = AutomationQueries()

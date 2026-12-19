@@ -16,10 +16,11 @@ from tests.integration.scenarios import (
     hold_contact_simulation,
     injected_overlap_simulation,
     runtime_map,
+    save_document,
 )
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     capture_save,
     load_simulation,
@@ -127,7 +128,7 @@ def test_normal_load_still_rejects_corrupt_diagnostics(field: str) -> None:
         state[field] = -1
     with pytest.raises(PersistenceError):
         load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state},
+            save_document(simulation, state=state),
             record_history=False,
         )
 
@@ -140,13 +141,7 @@ def test_completed_production_keeps_history_after_its_factory_is_destroyed() -> 
     job = simulation.automations[created.automation_id or ""]
     assert job.status is AutomationStatus.COMPLETED
     assert simulation.execute(RemoveEntityCommand("factory")).accepted
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
     _assert_continues_identically(simulation, restored, 3)
 
@@ -168,13 +163,7 @@ def test_completed_construction_keeps_history_after_its_builder_and_site_are_des
     assert job.parameters.constructed_entity_id is not None
     assert simulation.execute(RemoveEntityCommand("builder")).accepted
     assert simulation.execute(RemoveEntityCommand(job.parameters.constructed_entity_id)).accepted
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
     _assert_continues_identically(simulation, restored, 3)
 
@@ -202,11 +191,7 @@ def test_partially_completed_repair_restores_returned_members_without_reclaiming
     assert returned not in simulation.assignments
     if remove_returned:
         assert simulation.execute(RemoveEntityCommand(returned)).accepted
-    document = {
-        "schema": SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": simulation.export_state(),
-    }
+    document = save_document(simulation)
     restored = load_simulation_data(document)
     assert restored.export_state() == simulation.export_state()
     _assert_continues_identically(simulation, restored, 100)
@@ -298,13 +283,7 @@ def test_save_rejects_invalid_developer_income_state(mode: object, ticks: object
     state = simulation.export_state()
     state.update(developer_mode=mode, developer_income_ticks=ticks)
     with pytest.raises(PersistenceError, match="developer"):
-        load_simulation_data(
-            {
-                "schema": SAVE_SCHEMA,
-                "map": simulation.game_map.to_dict(),
-                "state": state,
-            }
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_save_capture_defers_packed_history_and_isolated_state_survives_play(
@@ -526,13 +505,7 @@ def test_current_save_round_trips_return_request_age_and_release_phase(
     holder = simulation.entities["holder"]
     holder.recovery_request_tick = request_tick
     holder.recovery_released = released
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
 
 
@@ -552,13 +525,7 @@ def test_current_save_preserves_pending_hold_progress_and_continues_without_a_pl
     holder.progress_distance = 1.0
     holder.no_progress_ticks = 31
     holder.route_ticks = 62
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
     assert not restored.entities["holder"].path
     assert restored.entities["holder"].route_ticks == 62
@@ -579,13 +546,7 @@ def test_hold_internal_progress_requires_the_current_saved_request_owner(fault: 
     if fault == "missing-request":
         holder.clear_recovery_request()
     with pytest.raises(PersistenceError, match="progress target must match its next waypoint"):
-        load_simulation_data(
-            {
-                "schema": SAVE_SCHEMA,
-                "map": simulation.game_map.to_dict(),
-                "state": simulation.export_state(),
-            }
-        )
+        load_simulation_data(save_document(simulation))
 
 
 @pytest.mark.parametrize("field", ["recovery_request_tick", "recovery_released"])
@@ -594,9 +555,7 @@ def test_current_save_requires_explicit_return_phase_fields(field: str) -> None:
     state = simulation.export_state()
     state["entities"]["holder"].pop(field)
     with pytest.raises(PersistenceError, match=rf"entity\.{field} is required"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 @pytest.mark.parametrize("owner", ["idle", "move", "building", "unarrived-defend", "paused"])
@@ -615,13 +574,7 @@ def test_current_save_rejects_return_requests_without_a_weak_business_owner(owne
             entity.defend_arrived = True
     entity.recovery_request_tick = 0
     with pytest.raises(PersistenceError, match="no weak return owner"):
-        load_simulation_data(
-            {
-                "schema": SAVE_SCHEMA,
-                "map": simulation.game_map.to_dict(),
-                "state": simulation.export_state(),
-            }
-        )
+        load_simulation_data(save_document(simulation))
 
 
 def test_current_save_preserves_arrived_defense_release_phase_at_its_station() -> None:
@@ -632,13 +585,7 @@ def test_current_save_preserves_arrived_defense_release_phase_at_its_station() -
     entity.defend_arrived = True
     entity.recovery_request_tick = 0
     entity.recovery_released = True
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
 
 
@@ -669,9 +616,7 @@ def test_new_save_rejects_corrupted_recovery_state(field: str, value: object) ->
     state = simulation.export_state()
     state["entities"]["holder"][field] = value
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 @pytest.mark.parametrize(
@@ -693,9 +638,7 @@ def test_save_rejects_invalid_movement_queue_and_attack_gathering_intent(
     state = simulation.export_state()
     state["entities"][entity_id][field] = value
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 @pytest.mark.parametrize("value", [True, -1, 0.5, 1, "0"])
@@ -704,9 +647,7 @@ def test_save_rejects_invalid_player_control_timestamp(value: object) -> None:
     state = simulation.export_state()
     state["entities"]["scout"]["last_player_control_tick"] = value
     with pytest.raises(PersistenceError, match="last_player_control_tick"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 @pytest.mark.parametrize("subject", ["missing", "builder", "factory", "enemy"])
@@ -721,9 +662,7 @@ def test_save_requires_player_control_timestamp_to_match_its_unit(subject: str) 
     else:
         state["entities"][subject]["last_player_control_tick"] = 0
     with pytest.raises(PersistenceError, match="last_player_control_tick|player control timestamp"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_save_rejects_direct_queue_conflicting_with_automation_control() -> None:
@@ -732,9 +671,7 @@ def test_save_rejects_direct_queue_conflicting_with_automation_control() -> None
     state = simulation.export_state()
     state["entities"]["scout"]["order_queue"] = [{"kind": "move", "position": [14, 14]}]
     with pytest.raises(PersistenceError, match="conflicts with automation control"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_modified_automation_round_trips_without_a_new_lifecycle_transition(
@@ -785,9 +722,7 @@ def test_load_rejects_inconsistent_production_timing(
     if field == "progress_ticks":
         state["automations"][result.automation_id]["parameters"]["cost_paid"] = False
     with pytest.raises(PersistenceError, match=diagnostic):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_load_rejects_unbounded_production_history() -> None:
@@ -798,9 +733,7 @@ def test_load_rejects_unbounded_production_history() -> None:
         f"produced_{index}" for index in range(PRODUCTION_HISTORY_LIMIT + 1)
     ]
     with pytest.raises(PersistenceError, match="bounded history limit"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_load_rejects_modified_tick_before_the_last_transition(
@@ -813,9 +746,7 @@ def test_load_rejects_modified_tick_before_the_last_transition(
     state = simulation.export_state()
     state["automations"][created.automation_id]["modified_tick"] = 2
     with pytest.raises(PersistenceError, match="modified tick"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_expanded_ordinary_defense_round_trips_and_continues(
@@ -831,13 +762,7 @@ def test_expanded_ordinary_defense_round_trips_and_continues(
     assert not parameters.gathering_point
     assert len(parameters.deployment_slots) == 2
     simulation.advance(3)
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
     assert run_replay(capture_replay(simulation)).export_state() == simulation.export_state()
     _assert_continues_identically(simulation, restored, 10)
@@ -868,9 +793,7 @@ def test_load_rejects_malformed_expanded_defense(
     else:
         parameters["assembly_radius"] = 0.0
     with pytest.raises(PersistenceError, match=reason):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def test_save_restores_spatial_state(make_map: Callable[[int], GameMap], tmp_path: Path) -> None:
@@ -1029,18 +952,15 @@ def test_save_load_round_trip_preserves_active_runtime_and_continuation(
 
 def test_terrain_speed_continues_after_save_and_replay(tmp_path: Path) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "saved_terrain_speed",
-                "name": "Saved terrain speed",
-                "width": 24,
-                "height": 12,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [[4, 0, 3, 12, "forest"], [7, 0, 4, 12, "road"]],
-                },
-                "entities": [{"id": "unit", "kind": "scout", "position": [2.5, 5.5]}],
-            }
+        scenario_map(
+            "saved_terrain_speed",
+            "Saved terrain speed",
+            (24, 12),
+            [placement("unit", "scout", 2.5, 5.5)],
+            terrain={
+                "default": "grass",
+                "rectangles": [[4, 0, 3, 12, "forest"], [7, 0, 4, 12, "road"]],
+            },
         )
     )
     destination = Point(20.5, 5.5)
@@ -1192,13 +1112,7 @@ def test_blueprint_and_unfinished_site_state_continues_after_loading(
             simulation.automations[result.automation_id or ""].reason_code
             == "INSUFFICIENT_RESOURCES"
         )
-    restored = load_simulation_data(
-        {
-            "schema": SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     assert restored.export_state() == simulation.export_state()
     _assert_continues_identically(simulation, restored, 80)
 
@@ -1236,9 +1150,7 @@ def test_save_rejects_inconsistent_construction_site(corruption: str) -> None:
     else:
         parameters.pop("site_entity_id")
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 def _assert_continues_identically(original: Simulation, restored: Simulation, ticks: int) -> None:
@@ -1258,16 +1170,16 @@ def test_growing_army_save_preserves_shared_cells_and_movement_continuation(
         selected = tuple(key for key, entity in simulation.entities.items() if entity.is_movable)
         assert simulation.execute(MoveCommand(selected, Point(35, 35))).accepted
         simulation.advance(5)
-    document = {
-        "schema": SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": simulation.export_state(),
-    }
+    document = save_document(simulation)
     restored = load_simulation_data(document)
     assert restored.export_state() == simulation.export_state()
     if gathering:
-        points = [point for entity in restored.entities.values() for point in entity.path]
-        assert points
-        assert len({id(point) for point in points}) == len(set(points))
+        paths = [entity.path for entity in restored.entities.values() if entity.path]
+        assert len(paths) >= 2
+        # Shared waypoints are fine. Consuming one route must leave its peers intact.
+        others = [tuple(path) for path in paths[1:]]
+        first = paths[0].pop(0)
+        assert [tuple(path) for path in paths[1:]] == others
+        paths[0].insert(0, first)
     _assert_continues_identically(simulation, restored, 20)
     assert "traffic_reservations" not in document["state"]

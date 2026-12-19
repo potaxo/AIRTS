@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.integration.scenarios import save_document
 
 from airts.adapters.persistence import (
-    MATCH_SAVE_SCHEMA,
     PersistenceError,
     load_simulation,
     load_simulation_data,
@@ -426,11 +426,7 @@ def test_command_center_production_survives_current_save() -> None:
     assert owner_status(simulation, "player") == "active"
     assert simulation.match_result is None
     state = simulation.export_state()
-    document = {
-        "schema": MATCH_SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": state,
-    }
+    document = save_document(simulation, state=state)
     restored = load_simulation_data(document)
     assert restored.match_result is None
     assert restored.opponents == simulation.opponents

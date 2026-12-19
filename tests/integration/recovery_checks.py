@@ -31,10 +31,14 @@ def _disc_metrics(
             px, py = before[i, 0] - before[j, 0], before[i, 1] - before[j, 1]
             rx = vx - after[j, 0] + before[j, 0]
             ry = vy - after[j, 1] + before[j, 1]
+            # The relative segment cannot touch if even its full travel along
+            # one axis cannot close that gap. Check every pair, including swaps.
+            contact = radii[i] + radii[j]
+            if abs(px) > contact + abs(rx) or abs(py) > contact + abs(ry):
+                continue
             vv = rx * rx + ry * ry
             t = min(1.0, max(0.0, -(px * rx + py * ry) / vv)) if vv else 0.0
             distance = hypot(px, py)
-            contact = radii[i] + radii[j]
             closest = hypot(px + rx * t, py + ry * t)
             max_deepening = max(max_deepening, min(distance, contact) - closest)
             depth = max(0.0, contact - hypot(after[i, 0] - after[j, 0], after[i, 1] - after[j, 1]))
@@ -104,6 +108,38 @@ class RecoveryChecks:
         assert float((np.linalg.norm(after - before, axis=1) - self.half_speeds).max()) <= 1e-8
         assert metrics[2] <= 1e-7
         return after, metrics
+
+    def check_passage(self, mover: str, ticks: int) -> bool:
+        """Check a commanded crossing and report whether passive return was requested."""
+        world = self.simulation
+        destination = world.entities[mover].move_target
+        assert destination is not None
+        start = world.tick
+        passive = tuple(key for key in self.ids if key != mover)
+        before = _positions(world, self.ids)
+        saw_request = False
+        for _ in range(ticks):
+            after, metrics = self.advance(before)
+            self.assert_passive_half_steps(passive, before, after)
+            assert metrics[2] <= 1e-7
+            before = after
+            if not saw_request:
+                saw_request = any(
+                    world.entities[k].recovery_request_tick is not None for k in passive
+                )
+
+        completed = [
+            event
+            for event in world.events.events
+            if event.tick > start
+            and event.subject_id == mover
+            and event.event_type.value == "movement_completed"
+        ]
+        assert len(completed) == 1
+        assert Point(*completed[0].details["position"]).distance_to(destination) <= 1e-8
+        assert world.entities[mover].position.distance_to(destination) <= 0.6
+        assert not world.entities[mover].path
+        return saw_request
 
     def assert_passive_half_steps(
         self, passive: tuple[str, ...], before: FloatArray, after: FloatArray

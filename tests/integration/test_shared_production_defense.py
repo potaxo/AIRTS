@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import pygame
 import pytest
-from tests.integration.scenarios import builder_factory_simulation
+from tests.integration.scenarios import builder_factory_simulation, save_document
 
-from airts.adapters.persistence import SAVE_SCHEMA, PersistenceError, load_simulation_data
+from airts.adapters.persistence import PersistenceError, load_simulation_data
 from airts.adapters.replay import capture_replay, run_replay
 from airts.contracts.automations import (
     Automation,
@@ -33,10 +33,6 @@ from airts.presentation.ui.automations import panel_rows
 from airts.simulation import Simulation
 from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
-
-
-def save_document(world: Simulation) -> dict[str, object]:
-    return {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": world.export_state()}
 
 
 def start_sources(

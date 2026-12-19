@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -18,29 +19,20 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.spatial_index import SpatialIndex
 from airts.simulation import Simulation
 from airts.systems.movement import position_clear
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 def line_army(count: int) -> tuple[Simulation, tuple[str, ...]]:
     ids = tuple(f"unit_{i:04d}" for i in range(count))
     return Simulation(
-        load_map_data(
-            {
-                "id": "line_defense",
-                "name": "Line defense",
-                "width": 160,
-                "height": 100,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": key,
-                        "kind": "heavy_tank",
-                        "position": [3.5 + i % 40 * 1.1, 3.5 + i // 40 * 1.1],
-                    }
-                    for i, key in enumerate(ids)
-                ],
-            }
+        scenario_map(
+            "line_defense",
+            "Line defense",
+            (160, 100),
+            [
+                placement(key, "heavy_tank", 3.5 + i % 40 * 1.1, 3.5 + i // 40 * 1.1)
+                for i, key in enumerate(ids)
+            ],
         )
     ), ids
 
@@ -137,15 +129,11 @@ def test_sparse_gathering_marked_line_stays_linear_and_saves(count: int, tmp_pat
 @pytest.mark.usefixtures("dense_production")
 def test_factory_reinforcements_add_rows_instead_of_a_central_gathering_disk() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "line_reinforcements",
-                "name": "Line reinforcements",
-                "width": 80,
-                "height": 60,
-                "terrain": {"default": "grass"},
-                "entities": [{"id": "factory", "kind": "factory", "position": [8, 8]}],
-            }
+        scenario_map(
+            "line_reinforcements",
+            "Line reinforcements",
+            (80, 60),
+            [placement("factory", "factory", 8, 8)],
         )
     )
     simulation.resources["player"] = 100000
@@ -183,15 +171,12 @@ def test_factory_line_preflight_uses_actual_deployment_clearance(
     if obstacle == "building":
         entities.append({"id": "obstacle", "kind": "factory", "position": [39, 17]})
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "production_line_clearance",
-                "name": "Production line clearance",
-                "width": 64,
-                "height": 40,
-                "terrain": {"default": "grass", "rectangles": rectangles},
-                "entities": entities,
-            }
+        scenario_map(
+            "production_line_clearance",
+            "Production line clearance",
+            (64, 40),
+            entities,
+            terrain={"default": "grass", "rectangles": rectangles},
         )
     )
     old_target = PolylineTarget((Point(22.5, 25.5), Point(30.5, 25.5)))

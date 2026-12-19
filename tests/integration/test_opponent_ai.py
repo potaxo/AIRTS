@@ -8,8 +8,9 @@ from dataclasses import replace
 
 import pytest
 from tests.integration.opponent_scenarios import opening_army, opponent_scenario
+from tests.integration.scenarios import save_document
 
-from airts.adapters.persistence import MATCH_SAVE_SCHEMA, PersistenceError, load_simulation_data
+from airts.adapters.persistence import PersistenceError, load_simulation_data
 from airts.adapters.replay import capture_replay, load_replay_data, run_replay
 from airts.contracts.automations import (
     AutomationStatus,
@@ -91,11 +92,7 @@ def test_base_rescue_overrides_an_unfavorable_forecast_and_survives_save() -> No
     assert squad.phase is SquadPhase.DEFENDING
     assert any(simulation.entities[key].pursue_target for key in squad.entity_ids)
     assert simulation.command_history == ()
-    document = {
-        "schema": MATCH_SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": simulation.export_state(),
-    }
+    document = save_document(simulation)
     restored = load_simulation_data(document)
     simulation.advance(20)
     restored.advance(20)
@@ -137,7 +134,7 @@ def test_projectile_casualties_flush_ai_squad_members_and_targets() -> None:
     assert memory.squads[0].target_id is None
 
 
-def test_decision_reuses_squad_metrics_and_rebuilds_them_after_recruitment() -> None:
+def test_army_center_and_strength_follow_deployment_and_recruitment() -> None:
     simulation = opponent_scenario(opening_army(4))
     memory = simulation.opponents["ai"]
     ids = [f"army_{index:04d}" for index in range(4)]
@@ -149,24 +146,41 @@ def test_decision_reuses_squad_metrics_and_rebuilds_them_after_recruitment() -> 
     decision = opponent_ai._Decision(
         simulation, "ai", memory, opponent_ai._DecisionWorld(simulation), home, home
     )
-    narrow_snapshot = opponent_ai._squad_snapshot(decision, narrow)
-    narrow_center = opponent_ai._squad_center(decision, narrow)
-    assert opponent_ai._squad_center(decision, narrow) is narrow_center
-    narrow_strength = narrow_snapshot.force_strength()
 
-    (view,) = opponent_ai._army_views(decision, [narrow, wide])
-    assert view.snapshots[0] is narrow_snapshot
-    assert view.center == opponent_ai._center(view.units)
-    assert view.force_strength() == pytest.approx(opponent_ai.force_strength(view.units))
-    (remainder,) = opponent_ai._army_views(decision, [wide])
-    assert remainder.center == opponent_ai._squad_center(decision, wide)
-    assert remainder.force_strength() < view.force_strength()
+    def check_force(groups: list[Squad], expected: list[str]) -> None:
+        (view,) = opponent_ai._army_views(decision, groups)
+        members = [simulation.entities[key] for key in expected]
+        assert [unit.entity_id for unit in view.units] == expected
+        assert view.center.x == pytest.approx(
+            sum(unit.position.x for unit in members) / len(members)
+        )
+        assert view.center.y == pytest.approx(
+            sum(unit.position.y for unit in members) / len(members)
+        )
+        assert view.force_strength() == pytest.approx(opponent_ai.force_strength(members))
 
+    check_force([narrow, wide], ids[:3])
+    check_force([wide], ids[1:3])
     opponent_ai._assign_squads(decision)
     assert narrow.entity_ids == ids
-    assert opponent_ai._squad_snapshot(decision, narrow) is not narrow_snapshot
-    assert opponent_ai._squad_center(decision, narrow) != narrow_center
-    assert opponent_ai._squad_snapshot(decision, narrow).force_strength() > narrow_strength
+    check_force([narrow], ids)
+
+
+def test_reinforcement_uses_updated_centers_and_respects_missions_and_factory_walls() -> None:
+    simulation = opponent_scenario(
+        tuple((EntityKind.LIGHT_TANK, x, 61.5) for x in (10.5, 30.5, 45.5, 50.5, 42.5, 65.5, 67.5))
+    )
+    memory = simulation.opponents["ai"]
+    ids = [f"army_{i:04d}" for i in range(7)]
+    groups = [Squad([key]) for key in ids[:5]]
+    groups[4].target_id = "player_factory"
+    memory.squads = groups
+    memory.field_armies = [FieldArmy([*groups[:3], groups[4]]), FieldArmy([groups[3]])]
+    simulation.advance(10)
+
+    # The first transfer brings the third group within range. The fourth and fifth
+    # have a different army or mission. Recruits east of the factory need a new squad.
+    assert [squad.entity_ids for squad in memory.squads] == [ids[:3], ids[3:4], ids[4:5], ids[5:]]
 
 
 def test_main_force_returns_for_a_raid_that_overwhelms_the_reserve() -> None:
@@ -181,9 +195,7 @@ def test_main_force_returns_for_a_raid_that_overwhelms_the_reserve() -> None:
     assert all(simulation.entities[key].pursue_target for key in squad.entity_ids)
 
 
-def test_spent_tactical_allowance_skips_planning_but_can_rescue_a_damaged_factory(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_spent_tactical_allowance_preserves_orders_but_can_rescue_a_damaged_factory() -> None:
     simulation = opponent_scenario(opening_army(12), ((EntityKind.HEAVY_TANK, 64.5, 63.5),))
     simulation.tick = 20
     simulation._opponent_command_count = 1
@@ -201,13 +213,11 @@ def test_spent_tactical_allowance_skips_planning_but_can_rescue_a_damaged_factor
     )
     decision.orders = 1
 
-    def unexpected_planning(*args: object) -> None:
-        pytest.fail("spent tactical allowance started ordinary field planning")
-
-    monkeypatch.setattr(opponent_ai, "_organize_field_armies", unexpected_planning)
-    monkeypatch.setattr(opponent_ai, "_drive_field_army", unexpected_planning)
+    candidates = simulation._opponent_candidate_count
     opponent_ai._drive_army(decision, threat, order_limit=1)
-    assert decision.orders == 1
+    assert decision.orders == simulation._opponent_command_count == 1
+    assert simulation._opponent_candidate_count == candidates
+    assert not memory.field_armies
     assert memory.squads[0].phase is SquadPhase.GATHERING
 
     factory.health = factory.profile.max_health // 2
@@ -351,13 +361,7 @@ def test_surplus_builds_all_combat_roles_and_shifts_investment_to_expensive_unit
         for unit in simulation.entities.values()
     )
     assert simulation.resources["ai"] < 3000
-    restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     simulation.advance(100)
     restored.advance(100)
     assert restored.export_state() == simulation.export_state()
@@ -503,11 +507,7 @@ def test_construction_budget_pauses_then_resumes_production_and_survives_save() 
     simulation.resources["ai"] = 200
     simulation.advance(20)
     assert simulation.opponents["ai"].budget_paused_ids
-    document = {
-        "schema": MATCH_SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": simulation.export_state(),
-    }
+    document = save_document(simulation)
     restored = load_simulation_data(document)
     simulation.advance(130)
     restored.advance(130)
@@ -721,13 +721,7 @@ def test_low_cash_economy_grows_before_continuous_production_consumes_the_income
     )
     simulation.advance(20)
     assert simulation.opponents["ai"].growth_credit > 0
-    restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     for current in (simulation, restored):
         current.advance(3000)
         assert any(
@@ -1197,11 +1191,7 @@ def test_large_cash_surplus_densifies_and_expands_beyond_old_building_caps(
         if isinstance(job.parameters, ProductionParameters) and job.parameters.produced_count
     }
     assert len(supplied) >= 8
-    document = {
-        "schema": MATCH_SAVE_SCHEMA,
-        "map": simulation.game_map.to_dict(),
-        "state": simulation.export_state(),
-    }
+    document = save_document(simulation)
     restored = load_simulation_data(document)
     assert restored.export_state() == simulation.export_state()
     restored.advance(60)
@@ -1462,13 +1452,7 @@ def test_upgrade_savings_pause_a_loop_survive_save_and_resume_when_funded() -> N
     assert simulation.automations[key].status is AutomationStatus.PAUSED
     assert key in simulation.opponents["ai"].budget_paused_ids
     assert simulation.entities["ai_income"].upgrade.remaining_ticks == 0
-    restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     for current in (simulation, restored):
         current.advance(1800)
         assert (
@@ -1486,13 +1470,7 @@ def test_income_upgrade_continuation_and_internal_commands_replay() -> None:
     simulation = income_upgrade_scenario()
     simulation.advance(150)
     assert simulation.entities["ai_income"].upgrade.remaining_ticks > 0
-    restored = load_simulation_data(
-        {
-            "schema": MATCH_SAVE_SCHEMA,
-            "map": simulation.game_map.to_dict(),
-            "state": simulation.export_state(),
-        }
-    )
+    restored = load_simulation_data(save_document(simulation))
     for current in (simulation, restored):
         current.advance(650)
         assert current.entities["ai_income"].upgrade.tier >= 2
@@ -1591,6 +1569,4 @@ def test_opponent_memory_rejects_malformed_saves(corruption: str) -> None:
     else:
         state.pop("opponents")
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": MATCH_SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))

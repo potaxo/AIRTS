@@ -2,33 +2,31 @@
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.presentation.app import AirtsApp
 from airts.presentation.opengl_renderer import OpenGLRenderer
 from airts.presentation.palette import TERRAIN_COLORS
 from airts.presentation.visuals.terrain import DETAIL_SIDE, SHORE_COLOR, detailed_surface
 from airts.simulation import Simulation
-from airts.world.map import Terrain, load_map_data
+from airts.world.map import Terrain
 
 
 def terrain_app() -> AirtsApp:
     return AirtsApp(
         Simulation(
-            load_map_data(
-                {
-                    "id": "terrain-appearance",
-                    "name": "Terrain appearance",
-                    "width": 24,
-                    "height": 20,
-                    "terrain": {
-                        "default": "grass",
-                        "rectangles": [
-                            [index * 4, 0, 4, 20, terrain.value]
-                            for index, terrain in enumerate(Terrain)
-                        ],
-                    },
-                    "entities": [{"id": "scout", "kind": "scout", "position": [1.5, 1.5]}],
-                }
+            scenario_map(
+                "terrain-appearance",
+                "Terrain appearance",
+                (24, 20),
+                [placement("scout", "scout", 1.5, 1.5)],
+                terrain={
+                    "default": "grass",
+                    "rectangles": [
+                        [index * 4, 0, 4, 20, terrain.value]
+                        for index, terrain in enumerate(Terrain)
+                    ],
+                },
             )
         )
     )

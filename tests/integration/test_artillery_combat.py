@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -11,58 +12,40 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import Point
 from airts.simulation import Simulation
 from airts.systems import movement
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 def artillery_simulation() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "artillery_splash",
-                "name": "Artillery splash",
-                "width": 32,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "gun", "kind": "artillery", "position": [2.5, 10.5]},
-                    {"id": "target", "kind": "builder", "owner": "enemy", "position": [14.5, 10.5]},
-                    {"id": "near", "kind": "builder", "owner": "enemy", "position": [13, 10.5]},
-                    {"id": "far", "kind": "builder", "owner": "enemy", "position": [12, 10.5]},
-                    {"id": "edge", "kind": "builder", "owner": "enemy", "position": [14.5, 13.5]},
-                    {
-                        "id": "outside",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [14.5, 14.5],
-                    },
-                    {"id": "friend", "kind": "builder", "position": [14.5, 12]},
-                    {
-                        "id": "building",
-                        "kind": "matter_synthesizer",
-                        "owner": "enemy",
-                        "position": [15, 8],
-                    },
-                ],
-            }
+        scenario_map(
+            "artillery_splash",
+            "Artillery splash",
+            (32, 24),
+            [
+                placement("gun", "artillery", 2.5, 10.5),
+                placement("target", "builder", 14.5, 10.5, owner="enemy"),
+                placement("near", "builder", 13, 10.5, owner="enemy"),
+                placement("far", "builder", 12, 10.5, owner="enemy"),
+                placement("edge", "builder", 14.5, 13.5, owner="enemy"),
+                placement("outside", "builder", 14.5, 14.5, owner="enemy"),
+                placement("friend", "builder", 14.5, 12),
+                placement("building", "matter_synthesizer", 15, 8, owner="enemy"),
+            ],
         )
     )
 
 
 def moving_artillery_simulation(kind: EntityKind, terrain: str = "grass") -> Simulation:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "artillery_prediction",
-                "name": "Artillery prediction",
-                "width": 40,
-                "height": 32,
-                "terrain": {"default": terrain},
-                "entities": [
-                    {"id": "gun", "kind": kind.value, "position": [3.5, 10.5]},
-                    {"id": "target", "kind": "builder", "owner": "enemy", "position": [11.5, 10.5]},
-                ],
-            }
+        scenario_map(
+            "artillery_prediction",
+            "Artillery prediction",
+            (40, 32),
+            [
+                placement("gun", kind.value, 3.5, 10.5),
+                placement("target", "builder", 11.5, 10.5, owner="enemy"),
+            ],
+            terrain={"default": terrain},
         )
     )
     assert simulation.execute(
@@ -144,18 +127,14 @@ def test_stopped_target_has_no_stale_lead() -> None:
 )
 def test_ordinary_weapons_launch_at_doubled_speed(kind: EntityKind, speed: float) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "ordinary_speed",
-                "name": "Ordinary speed",
-                "width": 16,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "gun", "kind": kind.value, "position": [2, 2]},
-                    {"id": "target", "kind": "builder", "owner": "enemy", "position": [5.5, 2.5]},
-                ],
-            }
+        scenario_map(
+            "ordinary_speed",
+            "Ordinary speed",
+            (16, 16),
+            [
+                placement("gun", kind.value, 2, 2),
+                placement("target", "builder", 5.5, 2.5, owner="enemy"),
+            ],
         )
     )
     assert simulation.execute(AttackCommand(("gun",), "target")).accepted

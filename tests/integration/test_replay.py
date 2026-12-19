@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.adapters.replay import (
     ReplayData,
@@ -27,7 +28,7 @@ from airts.contracts.commands import (
 from airts.contracts.spatial import Point, PointTarget
 from airts.navigation.spatial_index import SpatialIndex
 from airts.simulation import Simulation
-from airts.world.map import GameMap, load_example_map, load_map_data
+from airts.world.map import GameMap, load_example_map
 from airts.world.units.catalog import EntityKind
 
 
@@ -45,22 +46,14 @@ def test_internal_squad_exit_from_normal_hold_formation_replays(tmp_path: Path) 
     """Legal initial discs and ordinary commands reproduce actual passage and final events."""
     entity_ids = tuple(f"scout_{index:03d}" for index in range(100))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "normal_hold_formation_replay",
-                "name": "Normal Hold formation replay",
-                "width": 64,
-                "height": 48,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "scout",
-                        "position": [16.5 + index % 10, 16.5 + index // 10],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
+        scenario_map(
+            "normal_hold_formation_replay",
+            "Normal Hold formation replay",
+            (64, 48),
+            [
+                placement(entity_id, "scout", 16.5 + index % 10, 16.5 + index // 10)
+                for index, entity_id in enumerate(entity_ids)
+            ],
         ),
         random_seed=193,
     )
@@ -94,25 +87,19 @@ def test_map_defined_overlapping_mobile_discs_recover_and_replay(tmp_path: Path)
     """
     entity_ids = tuple(f"scout_{index:03d}" for index in range(100))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "initial_overlap_replay",
-                "name": "Map-defined overlap recovery replay",
-                "width": 64,
-                "height": 48,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "scout",
-                        "position": [
-                            16 + (index // 4) % 5 * 3 + (-0.05 if index % 2 == 0 else 0.05),
-                            16 + (index // 4) // 5 * 3 + (-0.05 if index % 4 < 2 else 0.05),
-                        ],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
+        scenario_map(
+            "initial_overlap_replay",
+            "Map-defined overlap recovery replay",
+            (64, 48),
+            [
+                placement(
+                    entity_id,
+                    "scout",
+                    16 + (index // 4) % 5 * 3 + (-0.05 if index % 2 == 0 else 0.05),
+                    16 + (index // 4) // 5 * 3 + (-0.05 if index % 4 < 2 else 0.05),
+                )
+                for index, entity_id in enumerate(entity_ids)
+            ],
         ),
         random_seed=197,
     )

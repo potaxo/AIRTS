@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from tests.integration.scenarios import interaction_simulation
+from tests.maps import placement, scenario_map
 
 from airts.adapters.replay import capture_replay, load_replay, run_replay, save_replay
 from airts.contracts.automations import AutomationStatus
@@ -24,7 +25,7 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import Point, PointTarget, PolylineTarget, rectangle_region
 from airts.presentation.app import AirtsApp, InputMode
 from airts.simulation import Simulation
-from airts.world.map import GameMap, load_map_data
+from airts.world.map import GameMap
 from airts.world.units.catalog import EntityKind
 
 
@@ -167,19 +168,15 @@ def test_box_selection_prefers_attack_capable_units_and_keeps_unarmed_fallback(
     owner: str, kind: EntityKind, expected: set[str]
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "combat_selection",
-                "name": "Combat selection",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "builder", "kind": "builder", "owner": owner, "position": [2.5, 2.5]},
-                    {"id": "other", "kind": kind.value, "owner": owner, "position": [5, 2]},
-                    {"id": "factory", "kind": "factory", "owner": owner, "position": [10, 2]},
-                ],
-            }
+        scenario_map(
+            "combat_selection",
+            "Combat selection",
+            (24, 16),
+            [
+                placement("builder", "builder", 2.5, 2.5, owner=owner),
+                placement("other", kind.value, 5, 2, owner=owner),
+                placement("factory", "factory", 10, 2, owner=owner),
+            ],
         )
     )
     app = AirtsApp(simulation)
@@ -220,29 +217,15 @@ def test_box_selection_keeps_owner_priority_and_enemy_buildings_read_only(
     start: Point, end: Point, expected: set[str]
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "building_selection",
-                "name": "Building selection",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "building", "kind": "factory", "position": [2, 2]},
-                    {
-                        "id": "enemy_unit",
-                        "kind": "scout",
-                        "owner": "enemy",
-                        "position": [10.5, 2.5],
-                    },
-                    {
-                        "id": "enemy_building",
-                        "kind": "factory",
-                        "owner": "enemy",
-                        "position": [14, 2],
-                    },
-                ],
-            }
+        scenario_map(
+            "building_selection",
+            "Building selection",
+            (24, 16),
+            [
+                placement("building", "factory", 2, 2),
+                placement("enemy_unit", "scout", 10.5, 2.5, owner="enemy"),
+                placement("enemy_building", "factory", 14, 2, owner="enemy"),
+            ],
         )
     )
     app = AirtsApp(simulation)

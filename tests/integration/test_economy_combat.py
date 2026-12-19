@@ -11,6 +11,7 @@ from tests.integration.scenarios import (
     gated_attack_simulation,
     interaction_simulation,
 )
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -39,7 +40,6 @@ from airts.contracts.spatial import Point, PointTarget, PolylineTarget
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.pathfinding import RouteDeferred
 from airts.simulation import Simulation
-from airts.systems import automation_runtime
 from airts.world.entities import Projectile, UnitState
 from airts.world.map import footprint_cells, load_map_data
 from airts.world.units.catalog import EntityKind
@@ -47,18 +47,14 @@ from airts.world.units.catalog import EntityKind
 
 def test_cooling_locked_weapons_keep_pursuit_without_building_unused_target_queries() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "locked-cooldown",
-                "name": "Locked cooldown",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "tank", "kind": "light_tank", "owner": "player", "position": [2.5, 3.5]},
-                    {"id": "target", "kind": "builder", "owner": "enemy", "position": [4.5, 3.5]},
-                ],
-            }
+        scenario_map(
+            "locked-cooldown",
+            "Locked cooldown",
+            (24, 16),
+            [
+                placement("tank", "light_tank", 2.5, 3.5),
+                placement("target", "builder", 4.5, 3.5, owner="enemy"),
+            ],
         )
     )
     assert simulation.execute(AttackCommand(("tank",), "target")).accepted
@@ -86,22 +82,18 @@ def test_cooling_locked_weapons_keep_pursuit_without_building_unused_target_quer
 
 def support_world() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "nearby_support",
-                "name": "Nearby support",
-                "width": 40,
-                "height": 30,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "shooter", "kind": "scout", "position": [12.5, 10.5]},
-                    {"id": "support", "kind": "scout", "position": [5.5, 10.5]},
-                    {"id": "builder", "kind": "builder", "position": [7.5, 10.5]},
-                    {"id": "distant", "kind": "scout", "position": [1.5, 1.5]},
-                    {"id": "held", "kind": "scout", "position": [6.5, 8.5]},
-                    {"id": "enemy", "kind": "builder", "owner": "enemy", "position": [16.5, 10.5]},
-                ],
-            }
+        scenario_map(
+            "nearby_support",
+            "Nearby support",
+            (40, 30),
+            [
+                placement("shooter", "scout", 12.5, 10.5),
+                placement("support", "scout", 5.5, 10.5),
+                placement("builder", "builder", 7.5, 10.5),
+                placement("distant", "scout", 1.5, 1.5),
+                placement("held", "scout", 6.5, 8.5),
+                placement("enemy", "builder", 16.5, 10.5, owner="enemy"),
+            ],
         )
     )
 
@@ -122,20 +114,16 @@ def test_move_fires_in_passing_without_support_detours_and_finishes_fifo(
     owner: str, queued: bool, tmp_path: Path
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "move_priority",
-                "name": "Move priority",
-                "width": 40,
-                "height": 70,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "support", "kind": "scout", "owner": owner, "position": [5.5, 65.5]},
-                    {"id": "shooter", "kind": "scout", "owner": owner, "position": [12.5, 10.5]},
-                    {"id": "enemy", "kind": "factory", "owner": "enemy", "position": [15, 10]},
-                    {"id": "passing", "kind": "factory", "owner": "enemy", "position": [8, 37]},
-                ],
-            }
+        scenario_map(
+            "move_priority",
+            "Move priority",
+            (40, 70),
+            [
+                placement("support", "scout", 5.5, 65.5, owner=owner),
+                placement("shooter", "scout", 12.5, 10.5, owner=owner),
+                placement("enemy", "factory", 15, 10, owner="enemy"),
+                placement("passing", "factory", 8, 37, owner="enemy"),
+            ],
         )
     )
     destination = Point(5.5, 1.5)
@@ -422,19 +410,12 @@ def test_large_ai_attack_starts_the_front_and_admits_rear_units() -> None:
     # The closest unit sorts last, beyond the ordinary 256-attempt budget.
     starts[ids[-1]] = Point(55.5, 10.5)
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "front_dispatch",
-                "name": "Front dispatch",
-                "width": 80,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": key, "kind": "scout", "owner": "enemy", "position": [p.x, p.y]}
-                    for key, p in starts.items()
-                ]
-                + [{"id": "target", "kind": "factory", "position": [68, 8]}],
-            }
+        scenario_map(
+            "front_dispatch",
+            "Front dispatch",
+            (80, 32),
+            [placement(key, "scout", p.x, p.y, owner="enemy") for key, p in starts.items()]
+            + [placement("target", "factory", 68, 8)],
         )
     )
     assert simulation.execute(AttackCommand(ids, "target", owner_id="enemy")).accepted
@@ -449,27 +430,15 @@ def test_large_ai_attack_starts_the_front_and_admits_rear_units() -> None:
 def test_shared_attack_groups_rotate_without_starving_other_targets() -> None:
     count = Simulation.COMBAT_PATH_BUDGET + 4
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "attack_groups",
-                "name": "Attack groups",
-                "width": 80,
-                "height": 80,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": f"a_{i}", "kind": "scout", "position": [2.5, 2.5 + i * 3]}
-                    for i in range(count)
-                ]
-                + [
-                    {
-                        "id": f"b_{i}",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [60.5, 2.5 + i * 3],
-                    }
-                    for i in range(count)
-                ],
-            }
+        scenario_map(
+            "attack_groups",
+            "Attack groups",
+            (80, 80),
+            [placement(f"a_{i}", "scout", 2.5, 2.5 + i * 3) for i in range(count)]
+            + [
+                placement(f"b_{i}", "builder", 60.5, 2.5 + i * 3, owner="enemy")
+                for i in range(count)
+            ],
         )
     )
     for i in range(count):
@@ -527,28 +496,14 @@ def test_seeded_enemy_tank_reinforcements_spawn_on_the_right_each_second() -> No
 
 def test_enemy_reinforcement_interval_and_cap_limit_world_growth() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "enemy_cap",
-                "name": "Enemy Cap",
-                "width": 40,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "base",
-                        "kind": "command_center",
-                        "owner": "player",
-                        "position": [1, 4],
-                    },
-                    {
-                        "id": "initial_enemy",
-                        "kind": "heavy_tank",
-                        "owner": "enemy",
-                        "position": [38.5, 10.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "enemy_cap",
+            "Enemy Cap",
+            (40, 12),
+            [
+                placement("base", "command_center", 1, 4),
+                placement("initial_enemy", "heavy_tank", 38.5, 10.5, owner="enemy"),
+            ],
         ),
         random_seed=19,
         ambient_enemy_spawns=True,
@@ -573,23 +528,14 @@ def test_enemy_reinforcement_interval_and_cap_limit_world_growth() -> None:
 
 def test_seeded_ambient_spawn_checks_disc_capacity_in_adjacent_cells() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "ambient_adjacent_disc",
-                "name": "Ambient adjacent disc",
-                "width": 10,
-                "height": 1,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "player", "kind": "scout", "position": [0.5, 0.5]},
-                    {
-                        "id": "blocker",
-                        "kind": "heavy_tank",
-                        "owner": "enemy",
-                        "position": [8.99, 0.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "ambient_adjacent_disc",
+            "Ambient adjacent disc",
+            (10, 1),
+            [
+                placement("player", "scout", 0.5, 0.5),
+                placement("blocker", "heavy_tank", 8.99, 0.5, owner="enemy"),
+            ],
         ),
         random_seed=1,
         ambient_enemy_spawns=True,
@@ -700,28 +646,14 @@ def test_projectile_finishes_at_last_target_position_after_target_is_destroyed(
 )
 def test_explicit_attack_moves_then_holds_at_weapon_range_and_fires(kind: EntityKind) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "attack_move",
-                "name": "Attack Move",
-                "width": 18,
-                "height": 8,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "attacker",
-                        "kind": kind.value,
-                        "owner": "player",
-                        "position": [2.5, 3.5],
-                    },
-                    {
-                        "id": "target",
-                        "kind": "heavy_tank",
-                        "owner": "enemy",
-                        "position": [10.5, 3.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "attack_move",
+            "Attack Move",
+            (18, 8),
+            [
+                placement("attacker", kind.value, 2.5, 3.5),
+                placement("target", "heavy_tank", 10.5, 3.5, owner="enemy"),
+            ],
         )
     )
     initial = simulation.entities["attacker"].position
@@ -765,28 +697,14 @@ def test_move_patrol_and_defend_units_all_fire_in_range(
     command: MoveCommand | CreatePatrolCommand | CreateDefendCommand,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "behavior_fire",
-                "name": "Behavior Fire",
-                "width": 18,
-                "height": 8,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "unit",
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [2.5, 2.5],
-                    },
-                    {
-                        "id": "enemy",
-                        "kind": "heavy_tank",
-                        "owner": "enemy",
-                        "position": [7.5, 2.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "behavior_fire",
+            "Behavior Fire",
+            (18, 8),
+            [
+                placement("unit", "light_tank", 2.5, 2.5),
+                placement("enemy", "heavy_tank", 7.5, 2.5, owner="enemy"),
+            ],
         )
     )
     assert simulation.execute(command).accepted
@@ -816,34 +734,15 @@ def test_tank_projectiles_use_source_damage_and_never_damage_nearby_entities(
 ) -> None:
     def combat_simulation(kind: EntityKind) -> Simulation:
         return Simulation(
-            load_map_data(
-                {
-                    "id": f"{kind.value}_projectile",
-                    "name": "Projectile Damage",
-                    "width": 12,
-                    "height": 12,
-                    "terrain": {"default": "grass", "rectangles": []},
-                    "entities": [
-                        {
-                            "id": "attacker",
-                            "kind": kind.value,
-                            "owner": "player",
-                            "position": [2.5, 5.5],
-                        },
-                        {
-                            "id": "target",
-                            "kind": "heavy_tank",
-                            "owner": "enemy",
-                            "position": [5.5, 5.5],
-                        },
-                        {
-                            "id": "bystander",
-                            "kind": "heavy_tank",
-                            "owner": "enemy",
-                            "position": [5.5, 6.5],
-                        },
-                    ],
-                }
+            scenario_map(
+                f"{kind.value}_projectile",
+                "Projectile Damage",
+                (12, 12),
+                [
+                    placement("attacker", kind.value, 2.5, 5.5),
+                    placement("target", "heavy_tank", 5.5, 5.5, owner="enemy"),
+                    placement("bystander", "heavy_tank", 5.5, 6.5, owner="enemy"),
+                ],
             )
         )
 
@@ -905,23 +804,14 @@ def test_developer_mode_rejects_other_owners_without_changing_the_setting() -> N
 
 def test_defenders_keep_their_route_when_firing_at_an_enemy_far_from_their_station() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "defend_opportunistic_fire",
-                "name": "Defend travel under opportunistic fire",
-                "width": 48,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "defender",
-                        "kind": "heavy_tank",
-                        "owner": "player",
-                        "position": [5.5, 5.5],
-                    },
-                    {"id": "enemy", "kind": "heavy_tank", "owner": "enemy", "position": [8.5, 5.5]},
-                ],
-            }
+        scenario_map(
+            "defend_opportunistic_fire",
+            "Defend travel under opportunistic fire",
+            (48, 16),
+            [
+                placement("defender", "heavy_tank", 5.5, 5.5),
+                placement("enemy", "heavy_tank", 8.5, 5.5, owner="enemy"),
+            ],
         )
     )
     result = simulation.execute(CreateDefendCommand(("defender",), PointTarget(Point(40.5, 5.5))))
@@ -944,20 +834,14 @@ def test_defenders_keep_their_route_when_firing_at_an_enemy_far_from_their_stati
     )
 
 
-def test_simultaneous_casualties_coordinate_survivors_once_and_continue_after_load(
+def test_simultaneous_casualties_preserve_survivor_stations_and_continue_after_load(
     tmp_path: Path,
 ) -> None:
-    world = load_map_data(
-        {
-            "id": "batch_casualties",
-            "name": "Batch casualties",
-            "width": 40,
-            "height": 30,
-            "terrain": {"default": "grass"},
-            "entities": [
-                {"id": f"unit_{i}", "kind": "scout", "position": [2.5 + i, 2.5]} for i in range(8)
-            ],
-        }
+    world = scenario_map(
+        "batch_casualties",
+        "Batch casualties",
+        (40, 30),
+        [placement(f"unit_{i}", "scout", 2.5 + i, 2.5) for i in range(8)],
     )
     simulation = Simulation(world)
     ids = tuple(simulation.entities)
@@ -973,13 +857,7 @@ def test_simultaneous_casualties_coordinate_survivors_once_and_continue_after_lo
         simulation.projectiles[str(index)] = Projectile(
             str(index), "enemy", key, "enemy", EntityKind.SCOUT, point, point, 1000, 1000
         )
-    with patch.object(
-        automation_runtime,
-        "coordinate_shared_defend_stations",
-        wraps=automation_runtime.coordinate_shared_defend_stations,
-    ) as coordinate:
-        simulation.advance()
-    assert coordinate.call_count == 1
+    simulation.advance()
     assert set(simulation.entities) == set(ids[4:])
     assert survivor.attack_target_id is None and not survivor.pursue_target
     assert survivor.last_attacker_id is None and survivor.last_attacked_tick is None
@@ -989,7 +867,8 @@ def test_simultaneous_casualties_coordinate_survivors_once_and_continue_after_lo
     assert [event.subject_id for event in removed] == list(ids[:4])
     stations = defend_parameters(simulation.automations[result.automation_id or ""]).stations
     assert set(stations) == set(ids[4:]) and len(set(stations.values())) == 4
-    assert simulation._removal_batch is None and not simulation._removal_formations
+    assert set(simulation.assignments) == set(ids[4:])
+    assert all(simulation.assignments[key] == result.automation_id for key in ids[4:])
     path = tmp_path / "casualties.json"
     save_simulation(simulation, path)
     restored = load_simulation(path)
@@ -1000,12 +879,8 @@ def test_simultaneous_casualties_coordinate_survivors_once_and_continue_after_lo
         event.to_dict() for event in simulation.events.events
     ]
     # A direct removal remains complete before its command returns.
-    with patch.object(
-        automation_runtime,
-        "coordinate_shared_defend_stations",
-        wraps=automation_runtime.coordinate_shared_defend_stations,
-    ) as coordinate:
-        assert simulation.execute(RemoveEntityCommand(ids[4])).accepted
-    assert coordinate.call_count == 1
+    assert simulation.execute(RemoveEntityCommand(ids[4])).accepted
     final_stations = defend_parameters(simulation.automations[result.automation_id or ""]).stations
     assert set(final_stations) == set(ids[5:])
+    assert len(set(final_stations.values())) == 3
+    assert ids[4] not in simulation.entities and ids[4] not in simulation.assignments

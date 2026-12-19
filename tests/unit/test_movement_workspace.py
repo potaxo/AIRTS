@@ -1,18 +1,115 @@
 """Derived movement storage follows live membership without retaining old profile rows."""
 
 import numpy as np
+import pytest
 
+from airts import _native
 from airts.contracts.spatial import Point
 from airts.systems.movement import (
     _CHANGED,
     _PRESSED,
     _PRESSURE_CHANGED,
+    _PROGRESSED,
     _RECOVERY_BLOCKED,
     MovementWorkspace,
     _movement_feedback,
 )
-from airts.world.entities import Entity
+from airts.world.entities import Entity, UnitState
 from airts.world.units.catalog import EntityKind
+
+
+def test_native_progress_publishes_fresh_coordinates_and_clears_blockage() -> None:
+    start = Point(2.25, 2.5)
+    scout = Entity("a", EntityKind.SCOUT, "player", start, 1)
+    scout.path = [Point(4.5, 2.5)]
+    blocked = {"a"}
+    _native.submit(
+        [scout],
+        np.array([[2.75, 2.5]]),
+        np.array([0], dtype=np.int64),
+        np.array([_CHANGED | _PROGRESSED], dtype=np.int64),
+        Point,
+        lambda *_: pytest.fail("no cell crossing"),
+        lambda *_: pytest.fail("ordinary progress needs no policy callback"),
+        8,
+        12,
+        blocked,
+        (_CHANGED, 0, _PRESSED, _PRESSURE_CHANGED, _PROGRESSED, 0),
+    )
+    assert scout.position == Point(2.75, 2.5)
+    assert start == Point(2.25, 2.5)
+    assert not blocked
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+def test_native_movement_order_breaks_axis_ties_and_retains_front_ties(parity: int) -> None:
+    positions = np.array([[2.0, 4.0], [2, 4], [4, 3], [5, 1], [1, 2], [7, 9]])
+    goals = positions + np.array([[1, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]])
+    targets = goals.copy()
+    targets[:2] = positions[:2] + [0, 1]  # Turn before heading to the remote goal.
+    routed = np.array([True, False, True, True, True, False])
+    priority = np.empty(len(positions), dtype=np.int64)
+    fronts = np.empty(len(positions))
+    for axis in (0, 1):
+        # Add one vertical route on the second pass to break the original tie.
+        if axis:
+            routed[1] = True
+            goals[1] = targets[1]
+        assert _native.movement_order(
+            positions, targets, goals, routed, parity, fronts, priority
+        ) == (axis, 4 + axis)
+        if axis:
+            np.testing.assert_array_equal(fronts, [-4, -4, 4, -1, 2, -9])
+            np.testing.assert_array_equal(priority ^ parity, [1, 1, 1, 1, 0, 1])
+            order = np.lexsort((fronts, priority)).tolist()
+            assert order.index(0) < order.index(1)
+        else:
+            np.testing.assert_array_equal(fronts, [-4, -2, 4, -1, 2, -7])
+            np.testing.assert_array_equal(priority ^ parity, [1, 1, 0, 1, 1, 1])
+
+
+def test_native_lookahead_reads_live_prefix_and_preserves_patrol_entry() -> None:
+    scout = Entity("a", EntityKind.SCOUT, "player", Point(1, 2), 1)
+    patrol = Entity("b", EntityKind.SCOUT, "player", Point(3, 4), 1)
+    scout.path = [Point(x, 2) for x in range(2, 7)]
+    patrol.path = [Point(3, 5), Point(3, 6)]
+    patrol.state = UnitState.PATROLLING
+    rows, points = np.empty((2, 7)), np.empty((4, 2))
+    radii = np.array([0.25, 0.25])
+
+    def pack() -> tuple[list[Entity], int]:
+        return _native.lookahead(
+            [scout, patrol],
+            {"a"},
+            5,
+            UnitState.PATROLLING,
+            lambda e: e is patrol,
+            2,
+            radii,
+            rows,
+            points,
+        )
+
+    assert pack() == ([scout], 2)
+    np.testing.assert_array_equal(rows[0], [1, 2, 0.25, 0, 2, 6, 2])
+    np.testing.assert_array_equal(points[:2], [[3, 2], [4, 2]])
+    scout.path.pop(0)
+    scout.path[1] = Point(7, 8)
+    scout.move_target = Point(9, 10)
+    assert pack() == ([scout], 2)
+    np.testing.assert_array_equal(rows[0, 5:], [9, 10])
+    np.testing.assert_array_equal(points[:2], [[7, 8], [5, 2]])
+
+    points = np.empty((3, 2))
+    with pytest.raises(ValueError, match="shape"):
+        pack()
+    points = np.empty((4, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="layout"):
+        pack()
+    points = np.empty((4, 2))
+    points.flags.writeable = False
+    with pytest.raises((BufferError, ValueError)):
+        pack()
 
 
 def test_profile_rows_follow_growth_reordering_kind_changes_and_shrinkage() -> None:

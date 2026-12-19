@@ -1,6 +1,7 @@
 """Cold search admission preserves FIFO intent, cancellation and current-save restoration."""
 
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import capture_save, load_simulation_data
 from airts.contracts.commands import StopCommand
@@ -9,7 +10,6 @@ from airts.contracts.spatial import Point
 from airts.simulation import Simulation
 from airts.systems import unit_orders
 from airts.world.entities import OrderKind, UnitOrder
-from airts.world.map import load_map_data
 
 
 def test_deferred_queued_moves_resume_without_losing_fifo_or_restored_intent(
@@ -18,18 +18,12 @@ def test_deferred_queued_moves_resume_without_losing_fifo_or_restored_intent(
     monkeypatch.setattr(unit_orders, "QUEUED_SEARCH_CELL_BUDGET", 1)
     ids = tuple(f"unit_{index}" for index in range(8))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "queued_cold_searches",
-                "name": "Queued cold searches",
-                "width": 80,
-                "height": 40,
-                "terrain": {"default": "forest"},
-                "entities": [
-                    {"id": key, "kind": "scout", "position": [2.5, 5.5 + index * 2]}
-                    for index, key in enumerate(ids)
-                ],
-            }
+        scenario_map(
+            "queued_cold_searches",
+            "Queued cold searches",
+            (80, 40),
+            [placement(key, "scout", 2.5, 5.5 + index * 2) for index, key in enumerate(ids)],
+            terrain={"default": "forest"},
         )
     )
     # Independent destinations and already-saved moves can lack a group anchor.

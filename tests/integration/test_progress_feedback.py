@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.commands import (
     CancelAutomationCommand,
@@ -23,26 +24,21 @@ from airts.presentation.ui.selection import draw_selection
 from airts.presentation.visuals.catalog import APPEARANCES
 from airts.presentation.visuals.gpu import ENTITY_FLOATS, pack_entities
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 @pytest.fixture
 def progress_app() -> AirtsApp:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "progress",
-                "name": "Progress feedback",
-                "width": 40,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "factory", "kind": "factory", "position": [5, 5]},
-                    {"id": "center", "kind": "command_center", "position": [14, 5]},
-                    {"id": "income", "kind": "matter_synthesizer", "position": [24, 5]},
-                ],
-            }
+        scenario_map(
+            "progress",
+            "Progress feedback",
+            (40, 24),
+            [
+                placement("factory", "factory", 5, 5),
+                placement("center", "command_center", 14, 5),
+                placement("income", "matter_synthesizer", 24, 5),
+            ],
         )
     )
     simulation.resources["player"] = 10_000

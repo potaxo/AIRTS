@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pygame
 import pytest
-from tests.integration.scenarios import economy_combat_simulation, runtime_map
+from tests.integration.scenarios import economy_combat_simulation, runtime_map, save_document
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     load_simulation,
     load_simulation_data,
@@ -38,7 +38,6 @@ from airts.contracts.spatial import Point, PointTarget, rectangle_region
 from airts.presentation.app import AirtsApp
 from airts.presentation.ui import automations
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -163,15 +162,11 @@ def test_auto_repair_respects_pause_and_manual_override(override: str) -> None:
 
 def test_auto_repair_without_facilities_retains_work_and_reports_failure() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "auto-repair-no-facility",
-                "name": "No facility",
-                "width": 8,
-                "height": 8,
-                "terrain": {"default": "grass"},
-                "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
-            }
+        scenario_map(
+            "auto-repair-no-facility",
+            "No facility",
+            (8, 8),
+            [placement("unit", "scout", 1.5, 1.5)],
         )
     )
     result = simulation.execute(
@@ -271,9 +266,7 @@ def test_saves_reject_missing_or_non_boolean_auto_repair(value: object) -> None:
     else:
         parameters["auto_repair"] = value
     with pytest.raises(PersistenceError, match="defend.auto_repair"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))
 
 
 @pytest.mark.parametrize("size", [(760, 520), AirtsApp.WINDOW_SIZE, (3840, 2160)])

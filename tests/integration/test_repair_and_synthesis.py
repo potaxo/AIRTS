@@ -5,9 +5,10 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.integration.scenarios import save_document
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     load_simulation,
     load_simulation_data,
@@ -110,13 +111,12 @@ def test_repair_command_selects_nearest_reachable_source_without_planning_each_r
     simulation = Simulation(load_map_data(data))
     simulation.entities["builder"].health = 10
     simulation.entities["outside"].health = 10
-    with patch("airts.simulation.service_route", wraps=service_route) as search:
-        result = simulation.execute(CreateRepairAndReturnCommand(("builder", "outside", "a")))
+    result = simulation.execute(CreateRepairAndReturnCommand(("builder", "outside", "a")))
     assert result.accepted
     parameters = simulation.automations[result.automation_id or ""].parameters
     assert isinstance(parameters, RepairParameters)
     assert parameters.destinations == {"builder": "factory", "outside": "hub"}
-    assert search.call_count == 0
+    assert simulation.navigation_expanded_cell_count == 0
     assert simulation.navigation_field_build_count == 0
     simulation.advance(10)
     assert simulation.entities["builder"].path
@@ -228,22 +228,18 @@ def test_hub_repairs_one_in_range_unit_until_full_then_switches(tmp_path: Path) 
 
 def hub_building_world() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "hub_buildings",
-                "name": "Hub buildings",
-                "width": 48,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "hub", "kind": "repair_hub", "position": [22, 12]},
-                    {"id": "building", "kind": "factory", "position": [26, 12]},
-                    {"id": "outside", "kind": "factory", "position": [24, 18]},
-                    {"id": "hostile", "kind": "factory", "owner": "enemy", "position": [16, 12]},
-                    {"id": "scaffold", "kind": "factory", "position": [22, 7]},
-                    {"id": "builder", "kind": "builder", "position": [25.5, 13.5]},
-                ],
-            }
+        scenario_map(
+            "hub_buildings",
+            "Hub buildings",
+            (48, 32),
+            [
+                placement("hub", "repair_hub", 22, 12),
+                placement("building", "factory", 26, 12),
+                placement("outside", "factory", 24, 18),
+                placement("hostile", "factory", 16, 12, owner="enemy"),
+                placement("scaffold", "factory", 22, 7),
+                placement("builder", "builder", 25.5, 13.5),
+            ],
         )
     )
 
@@ -664,10 +660,4 @@ def test_save_rejects_wrong_repair_target_kind(worker: str, target: str) -> None
     simulation = repair_world()
     simulation.entities[worker].repair_target_id = target
     with pytest.raises(PersistenceError, match="invalid repair target"):
-        load_simulation_data(
-            {
-                "schema": SAVE_SCHEMA,
-                "map": simulation.game_map.to_dict(),
-                "state": simulation.export_state(),
-            }
-        )
+        load_simulation_data(save_document(simulation))

@@ -6,12 +6,12 @@ from math import floor, hypot
 
 import numpy as np
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.commands import MoveCommand
 from airts.contracts.spatial import Point
 from airts.navigation.collision.geometry import collision_radius
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 
 
 def _segment_box_distance(start: Point, end: Point, x: int, y: int) -> float:
@@ -98,25 +98,22 @@ def test_partly_coincident_mixed_discs_release_through_corridor_into_free_area(
         f"unit_{(count - index - 1) if reverse_ids else index:03d}" for index in range(count)
     )
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "partial_coincidence_corridor_opening",
-                "name": "Partial coincidence corridor opening",
-                "width": 36,
-                "height": 24,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [[0, 0, 36, 10, "rock"], [0, 11, 14, 13, "rock"]],
-                },
-                "entities": [
-                    {
-                        "id": key,
-                        "kind": ("scout", "light_tank", "heavy_tank", "builder")[index % 4],
-                        "position": [20.5 + index % 9, 12.5 + index // 9],
-                    }
-                    for index, key in enumerate(ids)
-                ],
-            }
+        scenario_map(
+            "partial_coincidence_corridor_opening",
+            "Partial coincidence corridor opening",
+            (36, 24),
+            [
+                {
+                    "id": key,
+                    "kind": ("scout", "light_tank", "heavy_tank", "builder")[index % 4],
+                    "position": [20.5 + index % 9, 12.5 + index // 9],
+                }
+                for index, key in enumerate(ids)
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": [[0, 0, 36, 10, "rock"], [0, 11, 14, 13, "rock"]],
+            },
         ),
         random_seed=211,
     )
@@ -164,15 +161,12 @@ def test_partly_coincident_mixed_discs_release_through_corridor_into_free_area(
 
 def test_scout_advances_tangent_to_wall_across_interior_grid_seams() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "tangent_wall_grid_seams",
-                "name": "Tangent wall grid seams",
-                "width": 24,
-                "height": 20,
-                "terrain": {"default": "grass", "rectangles": [[0, 0, 24, 10, "rock"]]},
-                "entities": [{"id": "scout", "kind": "scout", "position": [5.999999, 10.3]}],
-            }
+        scenario_map(
+            "tangent_wall_grid_seams",
+            "Tangent wall grid seams",
+            (24, 20),
+            [placement("scout", "scout", 5.999999, 10.3)],
+            terrain={"default": "grass", "rectangles": [[0, 0, 24, 10, "rock"]]},
         )
     )
     target = Point(19.5, 10.3)

@@ -10,6 +10,7 @@ from airts.systems.opponent_ai import (
     _minimum_distances,
     _nearest_enemy_index,
     _producer_nearby,
+    _staging_cell,
     _valid_placement_origins,
 )
 from airts.world.map import load_map_data
@@ -54,6 +55,32 @@ def test_numeric_producer_clearance_keeps_rectangles_and_the_strict_boundary(poi
     )
     assert _producer_nearby(boxes, float(x), float(y)) is expected
     assert not _producer_nearby(np.empty((0, 4)), float(x), float(y))
+
+
+@pytest.mark.parametrize("desired", [(0.0, 0.0), (-1.2, 4.5), (9.0, 8.0), (3.5, 2.7), (25.0, 25.0)])
+def test_staging_cell_matches_clipped_search_with_clearance_and_ties(
+    desired: tuple[float, float],
+) -> None:
+    blocked = np.zeros((12, 16), dtype=np.bool_)
+    blocked[1:5, 1:4] = True
+    boxes = np.array([[3.0, 3.0, 2.0, 2.0]])
+    x, y = desired
+    radius = 5
+    eligible = (
+        (col, row)
+        for row in range(blocked.shape[0])
+        for col in range(blocked.shape[1])
+        if abs(col - int(x)) <= radius
+        and abs(row - int(y)) <= radius
+        and not blocked[row, col]
+        and not _producer_nearby(boxes, col + 0.5, row + 0.5)
+    )
+    expected = min(
+        eligible,
+        key=lambda cell: (hypot(cell[0] + 0.5 - x, cell[1] + 0.5 - y), cell),
+        default=(-1, -1),
+    )
+    assert _staging_cell(blocked, boxes, x, y, radius) == expected
 
 
 @pytest.mark.parametrize("resource", [False, True])

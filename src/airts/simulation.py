@@ -8,7 +8,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from gc import collect as collect_garbage
 from math import hypot, sqrt
+from operator import attrgetter
 
+import airts._native as _native
 from airts.contracts.automations import (
     Automation,
     AutomationKind,
@@ -511,7 +513,7 @@ class Simulation:
             reclamation_system.drive_reclamation(self)
             # Movement and target ties use the same global ID order. Projectile
             # resolution can remove entries but cannot add or reorder survivors.
-            ordered = sorted(self.entities.values(), key=lambda e: e.entity_id)
+            ordered = sorted(self.entities.values(), key=attrgetter("entity_id"))
             movement_system.move_entities(self, ordered)
             combat_system.drive_projectiles(self)
             repair_system.drive_hubs(self)
@@ -686,18 +688,7 @@ class Simulation:
         for opponent in self.opponents.values():
             opponent.remove_entities(removed_ids)
         gatherings: dict[tuple[str, Point], list[str]] = {}
-        affected = [
-            entity.entity_id
-            for entity in self.entities.values()
-            if entity.attack_target_id in removed_ids
-            or entity.repair_target_id in removed_ids
-            or entity.reclaim_target_id in removed_ids
-            or entity.last_attacker_id in removed_ids
-            or (
-                entity.order_queue
-                and any(order.target_entity_id in removed_ids for order in entity.order_queue)
-            )
-        ]
+        affected = _native.dependents(self.entities, removed_ids)
         for key in sorted(affected):
             entity = self.entities[key]
             if entity.order_queue:

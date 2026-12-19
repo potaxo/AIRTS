@@ -4,10 +4,10 @@ from unittest.mock import patch
 
 import pygame
 import pytest
-from tests.integration.scenarios import builder_factory_simulation
+from tests.integration.scenarios import builder_factory_simulation, save_document
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import (
-    SAVE_SCHEMA,
     PersistenceError,
     capture_save,
     load_simulation_data,
@@ -32,7 +32,6 @@ from airts.presentation.opengl_renderer import OpenGLFrameBuilder
 from airts.presentation.rendering import SoftwareRenderer, order_feedback
 from airts.simulation import Simulation
 from airts.world.entities import OrderKind
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -106,23 +105,14 @@ def test_builder_finishes_movement_then_repairs_each_building_then_moves_and_res
 
 def attack_world() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "attack_fifo",
-                "name": "Attack FIFO",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "tank", "kind": "heavy_tank", "position": [3.5, 23.5]},
-                    {
-                        "id": "enemy",
-                        "kind": "resource_generator",
-                        "owner": "enemy",
-                        "position": [32, 12],
-                    },
-                ],
-            }
+        scenario_map(
+            "attack_fifo",
+            "Attack FIFO",
+            (64, 32),
+            [
+                placement("tank", "heavy_tank", 3.5, 23.5),
+                placement("enemy", "resource_generator", 32, 12, owner="enemy"),
+            ],
         )
     )
 
@@ -201,29 +191,22 @@ def test_live_box_selection_and_batched_shift_clicks_keep_attack_first_fifo(
 ) -> None:
     ids = tuple(f"tank_{index:02}" for index in range(40))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "live_attack_fifo",
-                "name": "Live attack FIFO",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": key, "kind": "light_tank", "position": [2.5 + i % 8, 10.5 + i // 8]}
-                    for i, key in enumerate(ids)
-                ]
-                + [
-                    {"id": "friendly_builder", "kind": "builder", "position": [10.5, 14.5]},
-                ]
-                + [
-                    {"id": key, "kind": "builder", "owner": "enemy", "position": position}
-                    for key, position in (
-                        ("first", [26.5, 12.5]),
-                        ("second", [42.5, 12.5]),
-                        ("third", [52.5, 25.5]),
-                    )
-                ],
-            }
+        scenario_map(
+            "live_attack_fifo",
+            "Live attack FIFO",
+            (64, 32),
+            [placement(key, "light_tank", 2.5 + i % 8, 10.5 + i // 8) for i, key in enumerate(ids)]
+            + [
+                placement("friendly_builder", "builder", 10.5, 14.5),
+            ]
+            + [
+                {"id": key, "kind": "builder", "owner": "enemy", "position": position}
+                for key, position in (
+                    ("first", [26.5, 12.5]),
+                    ("second", [42.5, 12.5]),
+                    ("third", [52.5, 25.5]),
+                )
+            ],
         )
     )
     pygame.font.init()
@@ -320,29 +303,15 @@ def test_live_box_selection_and_batched_shift_clicks_keep_attack_first_fifo(
 @pytest.mark.parametrize("queued", [False, True])
 def test_attack_fires_along_the_route_then_prioritizes_its_ordered_building(queued: bool) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "attack_route_fire",
-                "name": "Attack route fire",
-                "width": 48,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "tank", "kind": "light_tank", "position": [3.5, 10.5]},
-                    {
-                        "id": "target",
-                        "kind": "resource_generator",
-                        "owner": "enemy",
-                        "position": [24, 9],
-                    },
-                    {
-                        "id": "incidental",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [7.5, 12.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "attack_route_fire",
+            "Attack route fire",
+            (48, 32),
+            [
+                placement("tank", "light_tank", 3.5, 10.5),
+                placement("target", "resource_generator", 24, 9, owner="enemy"),
+                placement("incidental", "builder", 7.5, 12.5, owner="enemy"),
+            ],
         )
     )
     tank = simulation.entities["tank"]
@@ -384,34 +353,26 @@ def test_shift_army_destroys_each_enemy_in_order_before_moving(
 ) -> None:
     ids = tuple(f"tank_{index:02}" for index in range(count))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "army_attack_fifo",
-                "name": "Army attack FIFO",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": key,
-                        "kind": kind.value,
-                        "position": [2.5 + index % 8, 10.5 + index // 8 * 1.1],
-                    }
-                    for index, key in enumerate(ids)
-                ]
-                + [
-                    {
-                        "id": key,
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": position,
-                    }
-                    for key, position in (
-                        ("first", [30.5, 12.5]),
-                        ("second", [46.5, 12.5]),
-                    )
-                ],
-            }
+        scenario_map(
+            "army_attack_fifo",
+            "Army attack FIFO",
+            (64, 32),
+            [
+                placement(key, kind.value, 2.5 + index % 8, 10.5 + index // 8 * 1.1)
+                for index, key in enumerate(ids)
+            ]
+            + [
+                {
+                    "id": key,
+                    "kind": "builder",
+                    "owner": "enemy",
+                    "position": position,
+                }
+                for key, position in (
+                    ("first", [30.5, 12.5]),
+                    ("second", [46.5, 12.5]),
+                )
+            ],
         )
     )
     app = AirtsApp(simulation)
@@ -470,25 +431,16 @@ def test_shift_army_destroys_each_enemy_in_order_before_moving(
 @pytest.fixture
 def mixed_army() -> Simulation:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "mixed_direct_orders",
-                "name": "Mixed direct orders",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "tank", "kind": "light_tank", "position": [3.5, 16.5]},
-                    {"id": "builder", "kind": "builder", "position": [5.5, 16.5]},
-                    {"id": "factory", "kind": "factory", "position": [16, 20]},
-                    {
-                        "id": "enemy",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [30.5, 12.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "mixed_direct_orders",
+            "Mixed direct orders",
+            (64, 32),
+            [
+                placement("tank", "light_tank", 3.5, 16.5),
+                placement("builder", "builder", 5.5, 16.5),
+                placement("factory", "factory", 16, 20),
+                placement("enemy", "builder", 30.5, 12.5, owner="enemy"),
+            ],
         )
     )
     simulation.entities["factory"].health -= 30
@@ -660,23 +612,15 @@ def test_queued_gathering_at_a_building_uses_a_reachable_shared_entry(first: Poi
 def test_queued_work_admission_leaves_route_capacity_and_shares_the_repair_field() -> None:
     ids = tuple(f"builder_{index:02}" for index in range(32))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "queued_repair_budget",
-                "name": "Queued repair budget",
-                "width": 64,
-                "height": 32,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": key,
-                        "kind": "builder",
-                        "position": [2.5 + index % 8, 10.5 + index // 8 * 1.2],
-                    }
-                    for index, key in enumerate(ids)
-                ]
-                + [{"id": "factory", "kind": "factory", "position": [45, 10]}],
-            }
+        scenario_map(
+            "queued_repair_budget",
+            "Queued repair budget",
+            (64, 32),
+            [
+                placement(key, "builder", 2.5 + index % 8, 10.5 + index // 8 * 1.2)
+                for index, key in enumerate(ids)
+            ]
+            + [placement("factory", "factory", 45, 10)],
         )
     )
     simulation.entities["factory"].health -= 100
@@ -711,6 +655,4 @@ def test_corrupt_order_kind_target_and_capability_are_rejected(order: dict[str, 
     state = simulation.export_state()
     state["entities"]["builder"]["order_queue"] = [order]
     with pytest.raises(PersistenceError):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": simulation.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(simulation, state=state))

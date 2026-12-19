@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import ceil, sqrt
 
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.automations import DefendParameters, ProductionParameters
 from airts.contracts.commands import (
@@ -19,7 +20,6 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.spatial_index import SpatialIndex
 from airts.simulation import Simulation
 from airts.systems.movement import position_clear
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -54,19 +54,15 @@ def test_continuous_mixed_production_defense_arrivals_and_internal_squad_exit() 
     """Actual production/defense creates the crowd; no position injection occurs."""
     target = rectangle_region(Point(39, 27), Point(41, 29))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "normal_mixed_factory_internal_exit",
-                "name": "Normal mixed factory internal exit",
-                "width": 80,
-                "height": 60,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "factory_light", "kind": "factory", "position": [6, 8]},
-                    {"id": "factory_heavy", "kind": "factory", "position": [6, 20]},
-                    {"id": "generator", "kind": "resource_generator", "position": [2, 40]},
-                ],
-            }
+        scenario_map(
+            "normal_mixed_factory_internal_exit",
+            "Normal mixed factory internal exit",
+            (80, 60),
+            [
+                placement("factory_light", "factory", 6, 8),
+                placement("factory_heavy", "factory", 6, 20),
+                placement("generator", "resource_generator", 2, 40),
+            ],
         ),
         random_seed=173,
     )
@@ -201,22 +197,18 @@ def test_repeated_mixed_batches_to_same_area_do_not_introduce_overlap() -> None:
     count = 100
     side = ceil(sqrt(count))
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "normal_repeated_mixed_arrivals",
-                "name": "Normal repeated mixed arrivals",
-                "width": 80,
-                "height": 60,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": f"unit_{index:03d}",
-                        "kind": ("scout", "light_tank", "heavy_tank", "builder")[index % 4],
-                        "position": [4.5 + index % side, 8.5 + index // side],
-                    }
-                    for index in range(count)
-                ],
-            }
+        scenario_map(
+            "normal_repeated_mixed_arrivals",
+            "Normal repeated mixed arrivals",
+            (80, 60),
+            [
+                {
+                    "id": f"unit_{index:03d}",
+                    "kind": ("scout", "light_tank", "heavy_tank", "builder")[index % 4],
+                    "position": [4.5 + index % side, 8.5 + index // side],
+                }
+                for index in range(count)
+            ],
         ),
         random_seed=191,
     )

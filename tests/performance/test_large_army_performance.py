@@ -9,6 +9,14 @@ from math import ceil
 from time import perf_counter
 
 import pytest
+from tests.army_scenarios import (
+    assembled_simulation,
+    choke_simulation,
+    head_on_armies,
+    large_enemy_building_simulation,
+    large_line_simulation,
+    large_simulation,
+)
 
 from airts.contracts.automations import AutomationStatus, DefendParameters
 from airts.contracts.commands import (
@@ -23,8 +31,6 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import (
     Point,
     PointTarget,
-    PolygonRegion,
-    PolylineTarget,
     rectangle_region,
 )
 from airts.navigation.collision.geometry import collision_radius
@@ -36,214 +42,8 @@ from airts.world.skirmish import create_skirmish_map
 from airts.world.units.catalog import EntityKind
 
 
-def _large_simulation(unit_count: int, *, with_repair_hub: bool = False) -> Simulation:
-    entities: list[dict[str, object]] = [
-        {
-            "id": f"unit_{index:04d}",
-            "kind": "light_tank",
-            "owner": "player",
-            "position": [index % 50 + 0.5, index // 50 + 0.5],
-        }
-        for index in range(unit_count)
-    ]
-    if with_repair_hub:
-        entities.append(
-            {
-                "id": "repair",
-                "kind": "repair_hub",
-                "owner": "player",
-                "position": [60, 40],
-            }
-        )
-    return Simulation(
-        load_map_data(
-            {
-                "id": f"large_{unit_count}",
-                "name": "Large Army Performance",
-                "width": 80,
-                "height": 60,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": entities,
-            }
-        )
-    )
-
-
-def _assembled_simulation(
-    unit_count: int,
-) -> tuple[Simulation, tuple[str, ...], PolygonRegion]:
-    width = 50
-    height = 50
-    center = Point(width / 2, height / 2)
-    cells = sorted(
-        ((x, y) for y in range(height) for x in range(width)),
-        key=lambda cell: (
-            (cell[0] + 0.5 - center.x) ** 2 + (cell[1] + 0.5 - center.y) ** 2,
-            cell[1],
-            cell[0],
-        ),
-    )[:unit_count]
-    entity_ids = tuple(f"unit_{index:04d}" for index in range(unit_count))
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": f"assembled_{unit_count}",
-                "name": "Large Gathering Point",
-                "width": width,
-                "height": height,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [cell[0] + 0.5, cell[1] + 0.5],
-                    }
-                    for entity_id, cell in zip(entity_ids, cells, strict=True)
-                ],
-            }
-        )
-    )
-    return simulation, entity_ids, rectangle_region(Point(24, 24), Point(26, 26))
-
-
-def _choke_simulation(unit_count: int = 500) -> tuple[Simulation, tuple[str, ...]]:
-    columns = 25
-    entity_ids = tuple(f"unit_{index:04d}" for index in range(unit_count))
-    return (
-        Simulation(
-            load_map_data(
-                {
-                    "id": "generic_mass_choke",
-                    "name": "Generic Mass Choke",
-                    "width": 80,
-                    "height": 40,
-                    "terrain": {
-                        "default": "grass",
-                        "rectangles": [
-                            [40, 0, 10, 19, "water"],
-                            [40, 22, 10, 18, "water"],
-                        ],
-                    },
-                    "entities": [
-                        {
-                            "id": entity_id,
-                            "kind": "light_tank",
-                            "owner": "player",
-                            "position": [15.5 + index % columns, 10.5 + index // columns],
-                        }
-                        for index, entity_id in enumerate(entity_ids)
-                    ],
-                }
-            ),
-            random_seed=41,
-        ),
-        entity_ids,
-    )
-
-
-def _large_enemy_building_simulation() -> tuple[Simulation, tuple[str, ...]]:
-    entity_ids = tuple(f"unit_{index:04d}" for index in range(999))
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": "large_enemy_building",
-                "name": "Large Enemy Building Focus",
-                "width": 80,
-                "height": 60,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [index % 50 + 0.5, index // 50 + 0.5],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ]
-                + [
-                    {
-                        "id": "enemy_factory",
-                        "kind": "factory",
-                        "owner": "enemy",
-                        "position": [70, 45],
-                    }
-                ],
-            }
-        )
-    )
-    return simulation, entity_ids
-
-
-def _head_on_armies(per_group: int = 150) -> tuple[Simulation, tuple[str, ...], tuple[str, ...]]:
-    eastbound = tuple(f"east_{index:03d}" for index in range(per_group))
-    westbound = tuple(f"west_{index:03d}" for index in range(per_group))
-    entities = [
-        {
-            "id": entity_id,
-            "kind": "light_tank",
-            "owner": "player",
-            "position": [20.5 + index % 10, 5.5 + index // 10],
-        }
-        for index, entity_id in enumerate(eastbound)
-    ] + [
-        {
-            "id": entity_id,
-            "kind": "light_tank",
-            "owner": "player",
-            "position": [50.5 + index % 10, 5.5 + index // 10],
-        }
-        for index, entity_id in enumerate(westbound)
-    ]
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": "large_head_on_armies",
-                "name": "Large Head On Armies",
-                "width": 80,
-                "height": 40,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": entities,
-            }
-        )
-    )
-    return simulation, eastbound, westbound
-
-
-def _large_line_simulation(
-    unit_count: int = 500,
-) -> tuple[Simulation, tuple[str, ...], PolylineTarget]:
-    entity_ids = tuple(f"line_{index:04d}" for index in range(unit_count))
-    simulation = Simulation(
-        load_map_data(
-            {
-                "id": "large_line_automation",
-                "name": "Large Line Automation",
-                "width": 520,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": entity_id,
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [index + 10.5, 3.5],
-                    }
-                    for index, entity_id in enumerate(entity_ids)
-                ],
-            }
-        )
-    )
-    return (
-        simulation,
-        entity_ids,
-        PolylineTarget((Point(10.5, 10.5), Point(509.5, 10.5))),
-    )
-
-
 def test_thousand_unit_repair_selection_filters_before_shared_routing(check_timing: bool) -> None:
-    simulation = _large_simulation(1_000, with_repair_hub=True)
-    selected = tuple(f"unit_{index:04d}" for index in range(1_000))
+    simulation, selected = large_simulation(1_000, with_repair_hub=True)
     damaged = selected[::100]
     for entity_id in damaged:
         simulation.entities[entity_id].health = 17
@@ -264,7 +64,9 @@ def test_thousand_unit_repair_selection_filters_before_shared_routing(check_timi
 def test_repair_group_in_a_developed_world_selects_once_without_eager_paths(
     check_timing: bool, record_property: Callable[[str, object], None]
 ) -> None:
-    data = _large_simulation(1000, with_repair_hub=True).game_map.to_dict()
+    base, selected = large_simulation(1000, with_repair_hub=True)
+    data = base.game_map.to_dict()
+    del base
     data["width"] = data["height"] = 320
     data["terrain"] = {"default": "grass"}
     data["entities"].extend(
@@ -276,7 +78,6 @@ def test_repair_group_in_a_developed_world_selects_once_without_eager_paths(
         for i in range(120)
     )
     simulation = Simulation(load_map_data(data), record_history=False)
-    selected = tuple(f"unit_{i:04d}" for i in range(1000))
     damaged = selected[::10]
     for key in damaged:
         simulation.entities[key].health = 17
@@ -300,8 +101,7 @@ def test_repair_group_in_a_developed_world_selects_once_without_eager_paths(
 def test_thousand_unit_patrol_uses_bounded_shared_paths_and_realtime_ticks(
     check_timing: bool,
 ) -> None:
-    simulation = _large_simulation(1_000)
-    selected = tuple(f"unit_{index:04d}" for index in range(1_000))
+    simulation, selected = large_simulation(1_000)
     target = rectangle_region(Point(60, 5), Point(75, 25))
 
     command_started = perf_counter()
@@ -324,8 +124,7 @@ def test_thousand_unit_move_clusters_paths_without_blocking_the_command_loop(
     check_timing: bool,
     strict: bool,
 ) -> None:
-    simulation = _large_simulation(1_000)
-    selected = tuple(f"unit_{index:04d}" for index in range(1_000))
+    simulation, selected = large_simulation(1_000)
 
     started = perf_counter()
     if strict:
@@ -421,7 +220,7 @@ def test_gathering_on_large_river_map_does_not_freeze_input(
 def test_thousand_unit_gathering_point_expands_and_remains_stable_in_realtime(
     check_timing: bool,
 ) -> None:
-    simulation, entity_ids, target = _assembled_simulation(1_000)
+    simulation, entity_ids, target = assembled_simulation(1_000)
 
     command_started = perf_counter()
     result = simulation.execute(CreateDefendCommand(entity_ids, target, gathering_point=True))
@@ -462,7 +261,7 @@ def test_thousand_unit_gathering_point_expands_and_remains_stable_in_realtime(
 
 
 def test_thousand_unit_gathering_radius_contracts_after_half_are_reassigned() -> None:
-    simulation, entity_ids, target = _assembled_simulation(1_000)
+    simulation, entity_ids, target = assembled_simulation(1_000)
     created = simulation.execute(CreateDefendCommand(entity_ids, target, gathering_point=True))
     original = simulation.automations[created.automation_id or ""]
     assert isinstance(original.parameters, DefendParameters)
@@ -486,7 +285,7 @@ def test_thousand_unit_gathering_radius_contracts_after_half_are_reassigned() ->
 
 
 def test_five_hundred_unit_line_defense_uses_the_whole_line_evenly() -> None:
-    simulation, entity_ids, target = _large_line_simulation()
+    simulation, entity_ids, target = large_line_simulation()
     unit_count = len(entity_ids)
 
     result = simulation.execute(CreateDefendCommand(entity_ids, target))
@@ -511,7 +310,7 @@ def test_five_hundred_unit_line_defense_uses_the_whole_line_evenly() -> None:
 
 
 def test_five_hundred_unit_line_patrol_uses_shared_bounded_route_dispatch() -> None:
-    simulation, entity_ids, target = _large_line_simulation()
+    simulation, entity_ids, target = large_line_simulation()
     created = simulation.execute(CreatePatrolCommand(entity_ids, target))
     fields_before = simulation.navigation_field_build_count
 
@@ -529,8 +328,7 @@ def test_five_hundred_unit_line_patrol_uses_shared_bounded_route_dispatch() -> N
 
 
 def test_five_hundred_unit_repair_travel_uses_shared_bounded_route_dispatch() -> None:
-    simulation = _large_simulation(500, with_repair_hub=True)
-    entity_ids = tuple(f"unit_{index:04d}" for index in range(500))
+    simulation, entity_ids = large_simulation(500, with_repair_hub=True)
     for entity_id in entity_ids:
         simulation.entities[entity_id].health = 17
     created = simulation.execute(CreateRepairAndReturnCommand(entity_ids))
@@ -594,10 +392,10 @@ def test_delayed_unit_in_five_hundred_unit_army_avoids_repath_storm_and_keeps_pr
 def test_thousand_unit_enemy_focus_click_has_generous_hit_area_and_stays_responsive(
     check_timing: bool,
 ) -> None:
-    simulation = _large_simulation(1_000)
-    enemy = simulation.entities["unit_0999"]
+    simulation, ids = large_simulation(1_000)
+    enemy = simulation.entities[ids[-1]]
     enemy.owner_id = "enemy"
-    selected = tuple(f"unit_{index:04d}" for index in range(999))
+    selected = ids[:-1]
     app = AirtsApp(simulation)
     app.selected_entities = set(selected)
     click = Point(enemy.position.x + 2.0, enemy.position.y)
@@ -621,7 +419,7 @@ def test_thousand_unit_enemy_focus_click_has_generous_hit_area_and_stays_respons
 
 
 def test_five_hundred_unit_choke_preserves_throughput_with_bounded_work(check_timing: bool) -> None:
-    simulation, entity_ids = _choke_simulation()
+    simulation, entity_ids = choke_simulation()
     assert simulation.execute(MoveCommand(entity_ids, Point(70.5, 20.5))).accepted
     movement_attempts: list[int] = []
     collision_checks: list[int] = []
@@ -665,8 +463,8 @@ def test_five_hundred_unit_choke_preserves_throughput_with_bounded_work(check_ti
 
 
 def test_large_choke_is_deterministic_without_density_waiting() -> None:
-    first, first_ids = _choke_simulation(100)
-    second, second_ids = _choke_simulation(100)
+    first, first_ids = choke_simulation(100)
+    second, second_ids = choke_simulation(100)
     assert first_ids == second_ids
     for simulation in (first, second):
         assert simulation.execute(MoveCommand(first_ids, Point(70.5, 20.5))).accepted
@@ -684,7 +482,7 @@ def test_large_choke_is_deterministic_without_density_waiting() -> None:
 def test_thousand_unit_focus_click_targets_the_enemy_building_footprint_quickly(
     check_timing: bool,
 ) -> None:
-    simulation, entity_ids = _large_enemy_building_simulation()
+    simulation, entity_ids = large_enemy_building_simulation()
     app = AirtsApp(simulation)
     app.selected_entities = set(entity_ids)
     click = Point(70.2, 45.2)
@@ -710,7 +508,7 @@ def test_thousand_unit_focus_click_targets_the_enemy_building_footprint_quickly(
 
 
 def test_two_large_head_on_armies_pass_without_a_global_freeze(check_timing: bool) -> None:
-    simulation, eastbound, westbound = _head_on_armies()
+    simulation, eastbound, westbound = head_on_armies()
     assert simulation.execute(MoveCommand(eastbound, Point(70.5, 20.5))).accepted
     assert simulation.execute(MoveCommand(westbound, Point(9.5, 20.5))).accepted
 

@@ -33,7 +33,6 @@ def _neighbors(
     rows: int,
     bucket_size: float,
     scratch: IntArray,
-    limit: int = 0,
 ) -> int:
     count = 0
     left, right, top, bottom = _neighbor_bounds(x, y, radius, columns, rows, bucket_size)
@@ -43,8 +42,6 @@ def _neighbors(
             while other != -1:
                 dx, dy = x - positions[other, 0], y - positions[other, 1]
                 if dx * dx + dy * dy <= radius * radius:
-                    if limit and count == limit:
-                        return -1  # Abandon a full cache row before sorting.
                     scratch[count] = other
                     count += 1
                 other = links[other]

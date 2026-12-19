@@ -8,6 +8,7 @@ import pytest
 from tests.integration.scenarios import (
     runtime_map,
 )
+from tests.maps import placement, scenario_map
 
 from airts.contracts.automations import (
     AutomationKind,
@@ -35,24 +36,20 @@ from airts.contracts.spatial import Point, PointTarget, PolylineTarget, rectangl
 from airts.navigation.spatial_index import SpatialIndex
 from airts.simulation import Simulation
 from airts.world.entities import UnitState
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 def test_defend_dispatch_from_shared_anchor_cell_reaches_assigned_station() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "same_cell_defense_anchor",
-                "name": "Same-cell defense anchor",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": [[5, 0, 1, 12, "forest"]]},
-                "entities": [
-                    {"id": "first", "kind": "scout", "position": [2.5, 4.5]},
-                    {"id": "second", "kind": "scout", "position": [4.75, 4.5]},
-                ],
-            }
+        scenario_map(
+            "same_cell_defense_anchor",
+            "Same-cell defense anchor",
+            (12, 12),
+            [
+                placement("first", "scout", 2.5, 4.5),
+                placement("second", "scout", 4.75, 4.5),
+            ],
+            terrain={"default": "grass", "rectangles": [[5, 0, 1, 12, "forest"]]},
         )
     )
     anchor, destination = Point(4.25, 4.5), Point(6.75, 4.5)
@@ -89,24 +86,17 @@ def test_defend_dispatch_from_shared_anchor_cell_reaches_assigned_station() -> N
 
 def test_defenses_share_enemy_queries_by_owner_and_refresh_each_tick() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "shared_defense_queries",
-                "name": "Shared defense queries",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"{owner}_{index}",
-                        "kind": "builder",
-                        "owner": owner,
-                        "position": [4.5 + side * 4, 4.5 + index * 3],
-                    }
-                    for side, owner in enumerate(("player", "enemy"))
-                    for index in range(2)
-                ],
-            }
+        scenario_map(
+            "shared_defense_queries",
+            "Shared defense queries",
+            (24, 16),
+            [
+                placement(
+                    f"{owner}_{index}", "builder", 4.5 + side * 4, 4.5 + index * 3, owner=owner
+                )
+                for side, owner in enumerate(("player", "enemy"))
+                for index in range(2)
+            ],
         )
     )
     for entity in simulation.entities.values():
@@ -138,20 +128,16 @@ def test_defenses_share_enemy_queries_by_owner_and_refresh_each_tick() -> None:
 @pytest.mark.parametrize("source", ["production", "construction"])
 def test_later_defense_sees_enemy_created_between_defense_updates(source: str) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "defense_membership_growth",
-                "name": "Defense membership growth",
-                "width": 24,
-                "height": 20,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "first", "kind": "builder", "position": [5.5, 4.5]},
-                    {"id": "later", "kind": "builder", "position": [6.5, 9.5]},
-                    {"id": "factory", "kind": "factory", "owner": "enemy", "position": [8, 12]},
-                    {"id": "builder", "kind": "builder", "owner": "enemy", "position": [9.5, 10.5]},
-                ],
-            }
+        scenario_map(
+            "defense_membership_growth",
+            "Defense membership growth",
+            (24, 20),
+            [
+                placement("first", "builder", 5.5, 4.5),
+                placement("later", "builder", 6.5, 9.5),
+                placement("factory", "factory", 8, 12, owner="enemy"),
+                placement("builder", "builder", 9.5, 10.5, owner="enemy"),
+            ],
         )
     )
     assert simulation.execute(
@@ -196,17 +182,11 @@ def test_later_defense_sees_enemy_created_between_defense_updates(source: str) -
 
 
 def test_ownership_validation_is_atomic_and_structured() -> None:
-    game_map = load_map_data(
-        {
-            "id": "owners",
-            "name": "Owners",
-            "width": 8,
-            "height": 8,
-            "terrain": {"default": "grass", "rectangles": []},
-            "entities": [
-                {"id": "enemy", "kind": "scout", "owner": "enemy", "position": [1.5, 1.5]}
-            ],
-        }
+    game_map = scenario_map(
+        "owners",
+        "Owners",
+        (8, 8),
+        [placement("enemy", "scout", 1.5, 1.5, owner="enemy")],
     )
     simulation = Simulation(game_map)
     before = simulation.snapshot()
@@ -381,23 +361,12 @@ def test_defend_distributes_units_across_exact_area_stations() -> None:
 
 def test_direct_movement_queue_gets_route_admission_before_background_defenses() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "human_queue_admission",
-                "name": "Human queue admission",
-                "width": 80,
-                "height": 40,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"scout_{i:03d}",
-                        "kind": "scout",
-                        "position": [2.5 + i % 16, 2.5 + i // 16],
-                    }
-                    for i in range(160)
-                ]
-                + [{"id": "builder", "kind": "builder", "position": [30.5, 5.5]}],
-            }
+        scenario_map(
+            "human_queue_admission",
+            "Human queue admission",
+            (80, 40),
+            [placement(f"scout_{i:03d}", "scout", 2.5 + i % 16, 2.5 + i // 16) for i in range(160)]
+            + [placement("builder", "builder", 30.5, 5.5)],
         )
     )
     scouts = tuple(key for key in simulation.entities if key != "builder")
@@ -414,22 +383,11 @@ def test_direct_movement_queue_gets_route_admission_before_background_defenses()
 
 def test_area_defense_covers_interior_and_extent_while_gathering_stays_compact() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "area_coverage",
-                "name": "Area coverage",
-                "width": 50,
-                "height": 40,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"unit_{i:02d}",
-                        "kind": "scout",
-                        "position": [2.5 + i % 4, 2.5 + i // 4],
-                    }
-                    for i in range(16)
-                ],
-            }
+        scenario_map(
+            "area_coverage",
+            "Area coverage",
+            (50, 40),
+            [placement(f"unit_{i:02d}", "scout", 2.5 + i % 4, 2.5 + i // 4) for i in range(16)],
         )
     )
     ids = tuple(simulation.entities)
@@ -465,26 +423,14 @@ def test_area_defense_covers_interior_and_extent_while_gathering_stays_compact()
 
 def test_gathering_reinforcement_fills_center_before_outer_slots() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "gathering_outskirts",
-                "name": "Gathering Outskirts",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": "blocker",
-                        "kind": "light_tank",
-                        "position": [5.5, 5.5],
-                    },
-                    {
-                        "id": "incoming",
-                        "kind": "light_tank",
-                        "position": [4.5, 5.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "gathering_outskirts",
+            "Gathering Outskirts",
+            (12, 12),
+            [
+                placement("blocker", "light_tank", 5.5, 5.5),
+                placement("incoming", "light_tank", 4.5, 5.5),
+            ],
         )
     )
     result = simulation.execute(
@@ -515,31 +461,15 @@ def test_gathering_reinforcement_fills_center_before_outer_slots() -> None:
 
 def test_nearby_defenders_retaliate_then_return_when_attacker_runs_away() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "defend_response",
-                "name": "Defend Response",
-                "width": 26,
-                "height": 20,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {
-                        "id": f"guard_{index}",
-                        "kind": "light_tank",
-                        "owner": "player",
-                        "position": [2.5, 5.5 + index * 2],
-                    }
-                    for index in range(1, 4)
-                ]
-                + [
-                    {
-                        "id": "raider",
-                        "kind": "heavy_tank",
-                        "owner": "enemy",
-                        "position": [23.5, 2.5],
-                    }
-                ],
-            }
+        scenario_map(
+            "defend_response",
+            "Defend Response",
+            (26, 20),
+            [
+                placement(f"guard_{index}", "light_tank", 2.5, 5.5 + index * 2)
+                for index in range(1, 4)
+            ]
+            + [placement("raider", "heavy_tank", 23.5, 2.5, owner="enemy")],
         )
     )
     created = simulation.execute(
@@ -745,15 +675,8 @@ def test_unassigned_repaired_unit_returns_to_its_pre_repair_position() -> None:
 
 
 def test_repair_validation_fails_without_supported_friendly_building() -> None:
-    game_map = load_map_data(
-        {
-            "id": "no_repair",
-            "name": "No Repair",
-            "width": 8,
-            "height": 8,
-            "terrain": {"default": "grass", "rectangles": []},
-            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
-        }
+    game_map = scenario_map(
+        "no_repair", "No Repair", (8, 8), [placement("unit", "scout", 1.5, 1.5)]
     )
     simulation = Simulation(game_map)
     simulation.entities["unit"].health = 5
@@ -771,18 +694,11 @@ def test_repeating_expanded_defend_preserves_stations_during_ownership_transfer(
     gathering_point: bool,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "repeat_defend",
-                "name": "Repeat expanded defense",
-                "width": 20,
-                "height": 20,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": f"unit_{index}", "kind": "heavy_tank", "position": [2.5 + index, 2.5]}
-                    for index in range(3)
-                ],
-            }
+        scenario_map(
+            "repeat_defend",
+            "Repeat expanded defense",
+            (20, 20),
+            [placement(f"unit_{index}", "heavy_tank", 2.5 + index, 2.5) for index in range(3)],
         )
     )
     target = rectangle_region(Point(12, 12), Point(13, 13))

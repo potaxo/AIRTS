@@ -4,8 +4,10 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.integration.scenarios import save_document
+from tests.maps import placement, scenario_map
 
-from airts.adapters.persistence import SAVE_SCHEMA, PersistenceError, load_simulation_data
+from airts.adapters.persistence import PersistenceError, load_simulation_data
 from airts.adapters.replay import capture_replay, run_replay
 from airts.contracts.automations import ConstructionParameters
 from airts.contracts.commands import (
@@ -17,51 +19,26 @@ from airts.contracts.spatial import Point
 from airts.presentation.app import AirtsApp
 from airts.simulation import Simulation
 from airts.systems.economy import income_per_second
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
 @pytest.fixture
 def world() -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "aggregate_income",
-                "name": "Aggregate income",
-                "width": 40,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "center", "kind": "command_center", "position": [2, 16]},
-                    {
-                        "id": "enemy_center",
-                        "kind": "command_center",
-                        "position": [20, 2],
-                        "owner": "enemy",
-                    },
-                    {
-                        "id": "ally_center",
-                        "kind": "command_center",
-                        "position": [20, 16],
-                        "owner": "ai_ally",
-                    },
-                    {"id": "extractor", "kind": "resource_generator", "position": [2, 2]},
-                    {"id": "synthesizer", "kind": "matter_synthesizer", "position": [8, 2]},
-                    {"id": "builder", "kind": "builder", "position": [10.5, 10.5]},
-                    {
-                        "id": "enemy",
-                        "kind": "resource_generator",
-                        "position": [30, 2],
-                        "owner": "enemy",
-                    },
-                    {
-                        "id": "ally",
-                        "kind": "resource_generator",
-                        "position": [30, 16],
-                        "owner": "ai_ally",
-                    },
-                ],
-            }
+        scenario_map(
+            "aggregate_income",
+            "Aggregate income",
+            (40, 24),
+            [
+                placement("center", "command_center", 2, 16),
+                placement("enemy_center", "command_center", 20, 2, owner="enemy"),
+                placement("ally_center", "command_center", 20, 16, owner="ai_ally"),
+                placement("extractor", "resource_generator", 2, 2),
+                placement("synthesizer", "matter_synthesizer", 8, 2),
+                placement("builder", "builder", 10.5, 10.5),
+                placement("enemy", "resource_generator", 30, 2, owner="enemy"),
+                placement("ally", "resource_generator", 30, 16, owner="ai_ally"),
+            ],
         )
     )
 
@@ -171,9 +148,7 @@ def test_load_rebuilds_totals_and_preserves_both_income_phases(world: Simulation
     world.advance(4)
     state = world.export_state()
     assert "_income_per_second" not in state
-    restored = load_simulation_data(
-        {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": state}
-    )
+    restored = load_simulation_data(save_document(world, state=state))
     assert income_per_second(restored, "player") == 2000 + player_income
     assert income_per_second(restored, "enemy") == 5 * ai_income
     for simulation in (world, restored):
@@ -199,9 +174,7 @@ def test_save_rejects_missing_or_invalid_ai_income(world: Simulation, value: obj
     else:
         state["ai_income_multiplier"] = value
     with pytest.raises(PersistenceError, match="ai_income_multiplier"):
-        load_simulation_data(
-            {"schema": SAVE_SCHEMA, "map": world.game_map.to_dict(), "state": state}
-        )
+        load_simulation_data(save_document(world, state=state))
 
 
 def test_resource_header_advertises_total_income_including_bonus(world: Simulation) -> None:

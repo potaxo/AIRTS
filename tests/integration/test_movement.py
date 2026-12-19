@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from tests.integration.scenarios import hold_contact_simulation
+from tests.maps import placement, scenario_map
 
 from airts.adapters.persistence import load_simulation, save_simulation
 from airts.adapters.replay import capture_replay, run_replay
@@ -26,25 +27,21 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.simulation import Simulation
 from airts.systems.movement import position_clear, skip_crowded_waypoints
 from airts.world.entities import UnitState
-from airts.world.map import GameMap, load_map_data
+from airts.world.map import GameMap
 from airts.world.skirmish import create_skirmish_map
 from airts.world.units.catalog import EntityKind
 
 
 def test_quiet_body_writeback_clears_previous_pressure_and_keeps_wait_countdown() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "quiet_feedback",
-                "name": "Quiet feedback",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "quiet", "kind": "scout", "position": [2.5, 2.5]},
-                    {"id": "previous_contact", "kind": "scout", "position": [8.5, 8.5]},
-                ],
-            }
+        scenario_map(
+            "quiet_feedback",
+            "Quiet feedback",
+            (12, 12),
+            [
+                placement("quiet", "scout", 2.5, 2.5),
+                placement("previous_contact", "scout", 8.5, 8.5),
+            ],
         )
     )
     body = simulation.entities["previous_contact"]
@@ -64,15 +61,12 @@ def test_recovery_at_final_goal_completes_a_stale_detour() -> None:
     # blocked detour remains beyond the controller's shortcut window.
     radius = collision_radius(EntityKind.SCOUT)
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "recovery_at_goal",
-                "name": "Recovery at goal",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": [[3, 2, 1, 5, "rock"]]},
-                "entities": [{"id": "unit", "kind": "scout", "position": [3 - radius, 4.5]}],
-            }
+        scenario_map(
+            "recovery_at_goal",
+            "Recovery at goal",
+            (12, 12),
+            [placement("unit", "scout", 3 - radius, 4.5)],
+            terrain={"default": "grass", "rectangles": [[3, 2, 1, 5, "rock"]]},
         )
     )
     unit = simulation.entities["unit"]
@@ -91,18 +85,14 @@ def test_recovery_at_final_goal_completes_a_stale_detour() -> None:
 
 def test_contact_wait_is_not_arrival_at_a_defenders_occupied_station() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "waiting_return",
-                "name": "Waiting return",
-                "width": 16,
-                "height": 16,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "defender", "kind": "light_artillery", "position": [6.5, 6.5]},
-                    {"id": "occupant", "kind": "scout", "position": [12.5, 12.5]},
-                ],
-            }
+        scenario_map(
+            "waiting_return",
+            "Waiting return",
+            (16, 16),
+            [
+                placement("defender", "light_artillery", 6.5, 6.5),
+                placement("occupant", "scout", 12.5, 12.5),
+            ],
         )
     )
     result = simulation.execute(CreateDefendCommand(("defender",), PointTarget(Point(6.5, 6.5))))
@@ -141,15 +131,12 @@ def test_terrain_changes_actual_movement_speed(
     kind: EntityKind, terrain: str, speed_ratio: float
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "terrain_speed",
-                "name": "Terrain speed",
-                "width": 24,
-                "height": 12,
-                "terrain": {"default": terrain},
-                "entities": [{"id": "unit", "kind": kind.value, "position": [2.5, 5.5]}],
-            }
+        scenario_map(
+            "terrain_speed",
+            "Terrain speed",
+            (24, 12),
+            [placement("unit", kind.value, 2.5, 5.5)],
+            terrain={"default": terrain},
         )
     )
     unit = simulation.entities["unit"]
@@ -164,15 +151,12 @@ def test_terrain_changes_actual_movement_speed(
 
 def test_terrain_speed_updates_when_entering_and_leaving_forest() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "terrain_boundary",
-                "name": "Terrain boundary",
-                "width": 24,
-                "height": 12,
-                "terrain": {"default": "grass", "rectangles": [[4, 0, 2, 12, "forest"]]},
-                "entities": [{"id": "unit", "kind": "scout", "position": [2.5, 5.5]}],
-            }
+        scenario_map(
+            "terrain_boundary",
+            "Terrain boundary",
+            (24, 12),
+            [placement("unit", "scout", 2.5, 5.5)],
+            terrain={"default": "grass", "rectangles": [[4, 0, 2, 12, "forest"]]},
         )
     )
     unit = simulation.entities["unit"]
@@ -194,15 +178,12 @@ def test_terrain_speed_updates_when_entering_and_leaving_forest() -> None:
 
 def test_forest_diagonal_uses_speed_allowance_without_stopping_at_each_cell() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "forest_diagonal",
-                "name": "Forest diagonal",
-                "width": 32,
-                "height": 32,
-                "terrain": {"default": "forest"},
-                "entities": [{"id": "unit", "kind": "scout", "position": [3.5, 3.5]}],
-            }
+        scenario_map(
+            "forest_diagonal",
+            "Forest diagonal",
+            (32, 32),
+            [placement("unit", "scout", 3.5, 3.5)],
+            terrain={"default": "forest"},
         )
     )
     unit = simulation.entities["unit"]
@@ -227,25 +208,18 @@ def test_stalled_lookahead_retains_a_turn_around_grazing_obstacles(
     replanned: bool,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "grazing_route",
-                "name": "Grazing route",
-                "width": 24,
-                "height": 16,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [] if obstacle == "building" else [[9, 5, 4, 4, obstacle]],
-                },
-                "entities": [
-                    {"id": "unit", "kind": "heavy_tank", "position": [3.5, 4.5]},
-                    *(
-                        [{"id": "building", "kind": "factory", "position": [9, 5]}]
-                        if obstacle == "building"
-                        else []
-                    ),
-                ],
-            }
+        scenario_map(
+            "grazing_route",
+            "Grazing route",
+            (24, 16),
+            [
+                placement("unit", "heavy_tank", 3.5, 4.5),
+                *([placement("building", "factory", 9, 5)] if obstacle == "building" else []),
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": [] if obstacle == "building" else [[9, 5, 4, 4, obstacle]],
+            },
         )
     )
     unit = simulation.entities["unit"]
@@ -267,15 +241,12 @@ def test_stalled_lookahead_retains_a_turn_around_grazing_obstacles(
 @pytest.mark.parametrize("target", [Point(0.1, 4.5), Point(8.9, 7.5)])
 def test_single_gather_uses_reachable_capacity_at_edges(target: Point) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "edge_gather",
-                "name": "Edge gather",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": [[9, 5, 4, 4, "water"]]},
-                "entities": [{"id": "unit", "kind": "heavy_tank", "position": [3.5, 4.5]}],
-            }
+        scenario_map(
+            "edge_gather",
+            "Edge gather",
+            (24, 16),
+            [placement("unit", "heavy_tank", 3.5, 4.5)],
+            terrain={"default": "grass", "rectangles": [[9, 5, 4, 4, "water"]]},
         )
     )
     assert simulation.execute(MoveCommand(("unit",), target)).accepted
@@ -291,15 +262,12 @@ def test_hold_return_obeys_terrain_adjusted_passive_speed(
     terrain: str, maximum_step: float
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "terrain_hold_return",
-                "name": "Terrain Hold return",
-                "width": 24,
-                "height": 12,
-                "terrain": {"default": terrain},
-                "entities": [{"id": "unit", "kind": "scout", "position": [5.5, 5.5]}],
-            }
+        scenario_map(
+            "terrain_hold_return",
+            "Terrain Hold return",
+            (24, 12),
+            [placement("unit", "scout", 5.5, 5.5)],
+            terrain={"default": terrain},
         )
     )
     unit = simulation.entities["unit"]
@@ -322,19 +290,15 @@ def test_hold_return_obeys_terrain_adjusted_passive_speed(
 def test_move_from_injected_overlapping_selection_allocates_compatible_destinations() -> None:
     """An artificial compressed source must not become impossible final goals."""
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "compressed_selection_goals",
-                "name": "Compressed selection goals",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "scout", "kind": "scout", "position": [2.5, 6.5]},
-                    {"id": "light", "kind": "light_tank", "position": [4.5, 6.5]},
-                    {"id": "heavy", "kind": "heavy_tank", "position": [6.5, 6.5]},
-                ],
-            }
+        scenario_map(
+            "compressed_selection_goals",
+            "Compressed selection goals",
+            (24, 16),
+            [
+                placement("scout", "scout", 2.5, 6.5),
+                placement("light", "light_tank", 4.5, 6.5),
+                placement("heavy", "heavy_tank", 6.5, 6.5),
+            ],
         )
     )
     for entity in simulation.entities.values():
@@ -357,18 +321,14 @@ def test_move_from_injected_overlapping_selection_allocates_compatible_destinati
 
 def test_explicit_strict_move_preserves_existing_physically_legal_translated_layout() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "legal_selection_goals",
-                "name": "Legal selection goals",
-                "width": 24,
-                "height": 16,
-                "terrain": {"default": "grass", "rectangles": []},
-                "entities": [
-                    {"id": "scout", "kind": "scout", "position": [2.5, 6.5]},
-                    {"id": "heavy", "kind": "heavy_tank", "position": [4.5, 6.5]},
-                ],
-            }
+        scenario_map(
+            "legal_selection_goals",
+            "Legal selection goals",
+            (24, 16),
+            [
+                placement("scout", "scout", 2.5, 6.5),
+                placement("heavy", "heavy_tank", 4.5, 6.5),
+            ],
         )
     )
     assert simulation.execute(SetFormationCommand(("scout", "heavy"), True)).accepted
@@ -383,22 +343,14 @@ def test_default_move_gathers_independently_of_distance_and_army_size(
     unit_count: int, far: bool
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "explicit_move_formation",
-                "name": "Explicit move formation",
-                "width": 96,
-                "height": 64,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {
-                        "id": f"unit_{index:03d}",
-                        "kind": "scout",
-                        "position": [3.5 + index % 12 * 3, 3.5 + index // 12 * 3],
-                    }
-                    for index in range(unit_count)
-                ],
-            }
+        scenario_map(
+            "explicit_move_formation",
+            "Explicit move formation",
+            (96, 64),
+            [
+                placement(f"unit_{index:03d}", "scout", 3.5 + index % 12 * 3, 3.5 + index // 12 * 3)
+                for index in range(unit_count)
+            ],
         )
     )
     ids = tuple(simulation.entities)
@@ -432,18 +384,14 @@ def test_default_move_gathers_independently_of_distance_and_army_size(
 @pytest.mark.parametrize("distance", [3.0, 20.0])
 def test_nearby_and_distant_moves_and_queued_legs_always_gather(distance: float) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "move_distance_boundary",
-                "name": "Move distance boundary",
-                "width": 48,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "a", "kind": "scout", "position": [3.5, 6.5]},
-                    {"id": "b", "kind": "scout", "position": [7.5, 6.5]},
-                ],
-            }
+        scenario_map(
+            "move_distance_boundary",
+            "Move distance boundary",
+            (48, 24),
+            [
+                placement("a", "scout", 3.5, 6.5),
+                placement("b", "scout", 7.5, 6.5),
+            ],
         )
     )
     ids = tuple(simulation.entities)
@@ -488,18 +436,15 @@ def test_march_shares_weighted_detour_and_restores_through_save_and_replay(
     terrain: str, tmp_path: Path
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "shared_march_detour",
-                "name": "Shared march detour",
-                "width": 48,
-                "height": 24,
-                "terrain": {"default": "grass", "rectangles": [[12, 8, 20, 6, terrain]]},
-                "entities": [
-                    {"id": "a", "kind": "scout", "position": [3.5, 10.5]},
-                    {"id": "b", "kind": "scout", "position": [3.5, 14.5]},
-                ],
-            }
+        scenario_map(
+            "shared_march_detour",
+            "Shared march detour",
+            (48, 24),
+            [
+                placement("a", "scout", 3.5, 10.5),
+                placement("b", "scout", 3.5, 14.5),
+            ],
+            terrain={"default": "grass", "rectangles": [[12, 8, 20, 6, terrain]]},
         )
     )
     ids = tuple(simulation.entities)
@@ -556,15 +501,12 @@ def test_bounded_gathering_matches_complete_slots_and_reports_capacity(
     count: int, target: Point
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "bounded_gathering",
-                "name": "Bounded gathering",
-                "width": 48,
-                "height": 24,
-                "terrain": {"default": "grass", "rectangles": [[24, 0, 1, 24, "rock"]]},
-                "entities": [{"id": "factory", "kind": "factory", "position": [10, 10]}],
-            }
+        scenario_map(
+            "bounded_gathering",
+            "Bounded gathering",
+            (48, 24),
+            [placement("factory", "factory", 10, 10)],
+            terrain={"default": "grass", "rectangles": [[24, 0, 1, 24, "rock"]]},
         )
     )
     spatial_target = PointTarget(target)
@@ -719,18 +661,15 @@ def test_opposing_steps_cannot_tunnel_or_exceed_speed(vertical: bool, terrain: s
         return [y, x] if vertical else [x, y]
 
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "crossing",
-                "name": "Crossing",
-                "width": 12,
-                "height": 12,
-                "terrain": {"default": terrain},
-                "entities": [
-                    {"id": "a", "kind": "scout", "position": coordinates(4.5, 5.5)},
-                    {"id": "b", "kind": "scout", "position": coordinates(5.8, 5.5)},
-                ],
-            }
+        scenario_map(
+            "crossing",
+            "Crossing",
+            (12, 12),
+            [
+                {"id": "a", "kind": "scout", "position": coordinates(4.5, 5.5)},
+                {"id": "b", "kind": "scout", "position": coordinates(5.8, 5.5)},
+            ],
+            terrain={"default": terrain},
         )
     )
     assert simulation.execute(MoveCommand(("a",), Point(*coordinates(9.5, 5.5)))).accepted
@@ -843,28 +782,22 @@ def test_accepted_control_replacement_ends_hold_recovery(replacement: str) -> No
 
 def _contact_queue(count: int = 4, *, throat: bool = False, closed: bool = False) -> Simulation:
     return Simulation(
-        load_map_data(
-            {
-                "id": "contact_queue",
-                "name": "Contact queue",
-                "width": 24,
-                "height": 12,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": (
-                        (
-                            [[0, 0, 7, 5, "rock"], [0, 6, 7, 6, "rock"]]
-                            + ([[7, 0, 17, 12, "rock"]] if closed else [])
-                        )
-                        if throat
-                        else []
-                    ),
-                },
-                "entities": [
-                    {"id": f"unit_{i}", "kind": "scout", "position": [3.5 + i, 5.5]}
-                    for i in range(count)
-                ],
-            }
+        scenario_map(
+            "contact_queue",
+            "Contact queue",
+            (24, 12),
+            [placement(f"unit_{i}", "scout", 3.5 + i, 5.5) for i in range(count)],
+            terrain={
+                "default": "grass",
+                "rectangles": (
+                    (
+                        [[0, 0, 7, 5, "rock"], [0, 6, 7, 6, "rock"]]
+                        + ([[7, 0, 17, 12, "rock"]] if closed else [])
+                    )
+                    if throat
+                    else []
+                ),
+            },
         ),
         random_seed=181,
     )
@@ -891,22 +824,16 @@ def test_contact_pressure_transmits_through_a_short_stationary_queue() -> None:
 
 def test_scout_can_push_a_friendly_queue_through_an_open_throat() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "friendly_queue",
-                "name": "Friendly queue",
-                "width": 32,
-                "height": 12,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [[0, 0, 9, 5, "rock"], [0, 6, 9, 6, "rock"]],
-                },
-                "entities": [{"id": "a", "kind": "scout", "position": [2.5, 5.5]}]
-                + [
-                    {"id": f"b{i:02d}", "kind": "heavy_tank", "position": [4.5 + i * 0.94, 5.5]}
-                    for i in range(6)
-                ],
-            }
+        scenario_map(
+            "friendly_queue",
+            "Friendly queue",
+            (32, 12),
+            [placement("a", "scout", 2.5, 5.5)]
+            + [placement(f"b{i:02d}", "heavy_tank", 4.5 + i * 0.94, 5.5) for i in range(6)],
+            terrain={
+                "default": "grass",
+                "rectangles": [[0, 0, 9, 5, "rock"], [0, 6, 9, 6, "rock"]],
+            },
         )
     )
     target = Point(27.5, 5.5)
@@ -989,24 +916,21 @@ def test_defender_yields_without_losing_station_or_assignment() -> None:
 
 def test_hold_unreachable_anchor_sleeps_until_static_obstacles_change() -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "blocked_anchor",
-                "name": "Blocked anchor",
-                "width": 20,
-                "height": 12,
-                "terrain": {
-                    "default": "grass",
-                    "rectangles": [
-                        [8, 0, 2, 12, "rock"],
-                        [8, 4, 2, 4, "grass"],
-                    ],
-                },
-                "entities": [
-                    {"id": "holder", "kind": "scout", "position": [5.5, 5.5]},
-                    {"id": "factory", "kind": "factory", "position": [8, 4]},
+        scenario_map(
+            "blocked_anchor",
+            "Blocked anchor",
+            (20, 12),
+            [
+                placement("holder", "scout", 5.5, 5.5),
+                placement("factory", "factory", 8, 4),
+            ],
+            terrain={
+                "default": "grass",
+                "rectangles": [
+                    [8, 0, 2, 12, "rock"],
+                    [8, 4, 2, 4, "grass"],
                 ],
-            }
+            },
         )
     )
     assert simulation.execute(HoldPositionCommand(("holder",))).accepted

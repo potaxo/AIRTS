@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.commands import AttackCommand
 from airts.presentation.app import AirtsApp
@@ -13,7 +14,6 @@ from airts.presentation.gpu_shapes import SHAPE_FLOATS
 from airts.presentation.opengl_renderer import OpenGLFrameBuilder
 from airts.simulation import Simulation
 from airts.world.entities import SHELL_BLAST_TICKS
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -22,23 +22,16 @@ def test_artillery_arc_and_blast_use_both_backends_without_mutating_simulation(
     kind: EntityKind,
 ) -> None:
     simulation = Simulation(
-        load_map_data(
-            {
-                "id": "shell_visuals",
-                "name": "Shell visuals",
-                "width": 24,
-                "height": 24,
-                "terrain": {"default": "grass"},
-                "entities": [
-                    {"id": "gun", "kind": kind.value, "position": [2.5, 12.5]},
-                    {
-                        "id": "target",
-                        "kind": "builder",
-                        "owner": "enemy",
-                        "position": [2.5 + kind.profile.attack_range, 12.5],
-                    },
-                ],
-            }
+        scenario_map(
+            "shell_visuals",
+            "Shell visuals",
+            (24, 24),
+            [
+                placement("gun", kind.value, 2.5, 12.5),
+                placement(
+                    "target", "builder", 2.5 + kind.profile.attack_range, 12.5, owner="enemy"
+                ),
+            ],
         )
     )
     assert simulation.execute(AttackCommand(("gun",), "target")).accepted

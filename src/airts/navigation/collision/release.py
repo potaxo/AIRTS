@@ -6,7 +6,8 @@ import numpy as np
 
 from airts.navigation.collision._compile import compile_collision
 from airts.navigation.collision.geometry import _pair_normal, _root, _solve_step, _static_planes
-from airts.navigation.collision.neighbors import _neighbors
+from airts.navigation.collision.neighbor_cache import ContactNeighborRows
+from airts.navigation.collision.neighbors import _neighbor_bounds, _neighbors
 from airts.world._numeric import BoolArray, FloatArray, IntArray
 
 
@@ -172,6 +173,7 @@ def _release_contacts(
     pressure: BoolArray,
     relaying: BoolArray,
     contact_cohorts: IntArray | None,
+    cache: ContactNeighborRows,
 ) -> tuple[FloatArray, int]:
     """Construct a feasible *joint* seed for compressed contact components.
 
@@ -219,26 +221,49 @@ def _release_contacts(
         root = _root(parents, key)
         if component_sizes[root] == size:
             continue  # This component already owns every possible fringe body.
-        neighbors = _neighbors(
-            positions[key, 0],
-            positions[key, 1],
-            radii[key] + maximum_radius + (speeds[key] + maximum_step) * 0.25,
-            positions,
-            heads,
-            links,
-            columns,
-            rows,
-            bucket_size,
-            scratch,
+        x, y = positions[key, 0], positions[key, 1]
+        radius = radii[key] + maximum_radius + (speeds[key] + maximum_step) * 0.25
+        # Fringe discovery uses a narrower radius than the original contact row.
+        # Reuse its sorted IDs and distances, retaining the exact bucket boundary.
+        cached = len(cache.counts) != 0 and cache.counts[key] >= 0 and radius <= cache.ranges[key]
+        left, right, top, bottom = _neighbor_bounds(x, y, radius, columns, rows, bucket_size)
+        neighbors = (
+            cache.counts[key]
+            if cached
+            else _neighbors(
+                x,
+                y,
+                radius,
+                positions,
+                heads,
+                links,
+                columns,
+                rows,
+                bucket_size,
+                scratch,
+            )
         )
-        work[0] += neighbors - 1
         for index in range(neighbors):
-            other = scratch[index]
+            if cached:
+                other = cache.ids[key, index]
+                if cache.geometry[key, index, 0] > radius * radius:
+                    continue
+                bx, by = cache.spatial.body_cells[other]
+                if not (left <= bx <= right and top <= by <= bottom):
+                    continue
+            else:
+                other = scratch[index]
+            if other == key:
+                continue
+            work[0] += 1
             root, other_root = _root(parents, key), _root(parents, other)
             if root == other_root:
                 continue
             checks += 1
-            _, _, length = _pair_normal(key, other, positions, identity_directions)
+            if cached:
+                length = cache.geometry[key, index, 3]
+            else:
+                _, _, length = _pair_normal(key, other, positions, identity_directions)
             clearance = radii[key] + radii[other] - length
             if clearance < -(speeds[key] + speeds[other]) * 0.25:
                 continue

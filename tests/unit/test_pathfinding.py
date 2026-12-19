@@ -6,6 +6,7 @@ from random import Random
 
 import numpy as np
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.spatial import Point
 from airts.navigation.collision.geometry import constrained_step
@@ -15,7 +16,7 @@ from airts.navigation.pathfinding import (
     RoutingService,
     passable_segment_cells,
 )
-from airts.world.map import GameMap, load_map_data
+from airts.world.map import GameMap
 
 
 def test_arrival_area_uses_body_clear_goals_and_bounds_its_cache(
@@ -39,15 +40,12 @@ def test_arrival_area_uses_body_clear_goals_and_bounds_its_cache(
 
 
 def test_batch_terrain_costs_sample_centers_and_reject_invalid_coordinates() -> None:
-    game_map = load_map_data(
-        {
-            "id": "terrain_cost_sampling",
-            "name": "Terrain cost sampling",
-            "width": 4,
-            "height": 2,
-            "terrain": {"rows": [["grass", "forest", "road", "bridge"], ["water"] * 4]},
-            "entities": [{"id": "unit", "kind": "scout", "position": [0.5, 0.5]}],
-        }
+    game_map = scenario_map(
+        "terrain_cost_sampling",
+        "Terrain cost sampling",
+        (4, 2),
+        [placement("unit", "scout", 0.5, 0.5)],
+        terrain={"rows": [["grass", "forest", "road", "bridge"], ["water"] * 4]},
     )
     router = RoutingService(game_map)
     positions = np.array([[0.1, 0.8], [1.9, 0.1], [2.0, 0.5], [3.5, 0.5], [0.5, 1.5]])
@@ -61,25 +59,22 @@ def test_batch_terrain_costs_sample_centers_and_reject_invalid_coordinates() -> 
 
 def test_weighted_routes_match_independent_forward_search() -> None:
     rng = Random(41)
-    game_map = load_map_data(
-        {
-            "id": "routing",
-            "name": "Routing",
-            "width": 12,
-            "height": 12,
-            "terrain": {
-                "rows": [
-                    [
-                        rng.choice(("grass", "road", "forest"))
-                        if x == 0 and y == 0
-                        else rng.choice(("grass", "road", "forest", "water"))
-                        for x in range(12)
-                    ]
-                    for y in range(12)
+    game_map = scenario_map(
+        "routing",
+        "Routing",
+        (12, 12),
+        [placement("unit", "scout", 0.5, 0.5)],
+        terrain={
+            "rows": [
+                [
+                    rng.choice(("grass", "road", "forest"))
+                    if x == 0 and y == 0
+                    else rng.choice(("grass", "road", "forest", "water"))
+                    for x in range(12)
                 ]
-            },
-            "entities": [{"id": "unit", "kind": "scout", "position": [0.5, 0.5]}],
-        }
+                for y in range(12)
+            ]
+        },
     )
     router = RoutingService(game_map)
     passable = [(x, y) for y in range(12) for x in range(12) if game_map.is_cell_passable((x, y))]
@@ -156,15 +151,8 @@ def test_connectivity_tracks_obstacles_and_does_not_depend_on_cached_searches(
 
 
 def test_batch_connectivity_keeps_distinct_components_across_bitmap_words() -> None:
-    game_map = load_map_data(
-        {
-            "id": "isolated_cells",
-            "name": "Isolated cells",
-            "width": 20,
-            "height": 20,
-            "terrain": {"default": "grass"},
-            "entities": [{"id": "seed", "kind": "scout", "position": [1.5, 1.5]}],
-        }
+    game_map = scenario_map(
+        "isolated_cells", "Isolated cells", (20, 20), [placement("seed", "scout", 1.5, 1.5)]
     )
     router = RoutingService(game_map)
     blocked = frozenset((x, y) for y in range(20) for x in range(20) if (x + y) % 2)
@@ -178,15 +166,12 @@ def test_batch_connectivity_keeps_distinct_components_across_bitmap_words() -> N
 
 
 def test_branch_cost_continues_python_compensated_sum_without_changing_rounding() -> None:
-    game_map = load_map_data(
-        {
-            "id": "branch_cost",
-            "name": "Branch cost",
-            "width": 160,
-            "height": 4,
-            "terrain": {"rows": [["bridge", "grass", "forest", "road"] * 40 for _ in range(4)]},
-            "entities": [{"id": "unit", "kind": "scout", "position": [0.5, 0.5]}],
-        }
+    game_map = scenario_map(
+        "branch_cost",
+        "Branch cost",
+        (160, 4),
+        [placement("unit", "scout", 0.5, 0.5)],
+        terrain={"rows": [["bridge", "grass", "forest", "road"] * 40 for _ in range(4)]},
     )
     router = RoutingService(game_map)
     path = router.shared_path(Point(0.5, 0.5), Point(159.5, 0.5))
@@ -217,15 +202,12 @@ def test_branch_cost_continues_python_compensated_sum_without_changing_rounding(
 def test_numeric_group_branches_retain_endpoints_and_complete_weighted_cost(
     start: Point, anchor: Point, target: Point
 ) -> None:
-    game_map = load_map_data(
-        {
-            "id": "numeric_group_branch",
-            "name": "Numeric group branch",
-            "width": 160,
-            "height": 4,
-            "terrain": {"rows": [["forest", "grass", "bridge", "road"] * 40] * 4},
-            "entities": [{"id": "unit", "kind": "scout", "position": [0.2, 0.2]}],
-        }
+    game_map = scenario_map(
+        "numeric_group_branch",
+        "Numeric group branch",
+        (160, 4),
+        [placement("unit", "scout", 0.2, 0.2)],
+        terrain={"rows": [["forest", "grass", "bridge", "road"] * 40] * 4},
     )
     router = RoutingService(game_map)
     route = router.group_path(start, anchor, target, frozenset(), compact_approach=True)
@@ -318,19 +300,14 @@ def test_compiled_fields_preserve_exact_reverse_dijkstra_routes(
 ) -> None:
     """Cost ties must retain the pre-optimization path, not merely its length."""
     rng = Random(83)
-    game_map = load_map_data(
-        {
-            "id": "field_order",
-            "name": "Field order",
-            "width": 8,
-            "height": 8,
-            "terrain": {
-                "rows": [
-                    [rng.choice(("grass", "road", "forest")) for _ in range(8)] for _ in range(8)
-                ]
-            },
-            "entities": [{"id": "unit", "kind": "scout", "position": [0.5, 0.5]}],
-        }
+    game_map = scenario_map(
+        "field_order",
+        "Field order",
+        (8, 8),
+        [placement("unit", "scout", 0.5, 0.5)],
+        terrain={
+            "rows": [[rng.choice(("grass", "road", "forest")) for _ in range(8)] for _ in range(8)]
+        },
     )
     goals = (Point(7.5, 7.5), Point(0.5, 7.5))[:goal_count]
     blocked = frozenset((4, y) for y in range(8)) if with_wall else frozenset()
@@ -382,15 +359,8 @@ def test_compiled_fields_preserve_exact_reverse_dijkstra_routes(
 
 
 def test_cold_repair_search_stays_directed_and_keeps_the_shared_field() -> None:
-    game_map = load_map_data(
-        {
-            "id": "repair_corridor",
-            "name": "Repair corridor",
-            "width": 96,
-            "height": 64,
-            "terrain": {"default": "grass"},
-            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
-        }
+    game_map = scenario_map(
+        "repair_corridor", "Repair corridor", (96, 64), [placement("unit", "scout", 1.5, 1.5)]
     )
     start, goal = Point(20.5, 32.5), Point(75.5, 32.5)
     reference = RoutingService(game_map)
@@ -408,15 +378,8 @@ def test_cold_repair_search_stays_directed_and_keeps_the_shared_field() -> None:
 
 
 def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
-    game_map = load_map_data(
-        {
-            "id": "recovery_batch",
-            "name": "Recovery batch",
-            "width": 96,
-            "height": 64,
-            "terrain": {"default": "grass"},
-            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
-        }
+    game_map = scenario_map(
+        "recovery_batch", "Recovery batch", (96, 64), [placement("unit", "scout", 1.5, 1.5)]
     )
     router = RoutingService(game_map, maximum_fields=1)
     reference = RoutingService(game_map)
@@ -451,15 +414,8 @@ def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
 
 
 def test_local_building_changes_reuse_only_untouched_frontiers() -> None:
-    game_map = load_map_data(
-        {
-            "id": "local_change",
-            "name": "Local change",
-            "width": 20,
-            "height": 12,
-            "terrain": {"default": "grass"},
-            "entities": [{"id": "unit", "kind": "scout", "position": [1.5, 1.5]}],
-        }
+    game_map = scenario_map(
+        "local_change", "Local change", (20, 12), [placement("unit", "scout", 1.5, 1.5)]
     )
     router = RoutingService(game_map)
     goal, near, far = Point(1.5, 1.5), Point(2.5, 1.5), Point(18.5, 1.5)

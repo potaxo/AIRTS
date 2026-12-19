@@ -4,38 +4,29 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.spatial import Point
 from airts.presentation.app import AirtsApp
 from airts.simulation import Simulation
-from airts.world.map import load_map_data
 
 
 def targeting_app(tile: float) -> AirtsApp:
     pygame.font.init()
     app = AirtsApp(
         Simulation(
-            load_map_data(
-                {
-                    "id": "pointer",
-                    "name": "Pointer",
-                    "width": 80,
-                    "height": 80,
-                    "terrain": {"default": "grass", "rectangles": []},
-                    "entities": [
-                        {"id": "builder", "kind": "builder", "position": [8.5, 10.5]},
-                        {"id": "tank", "kind": "light_tank", "position": [10.5, 10.5]},
-                        {"id": "unit", "kind": "scout", "position": [20.6, 17.5]},
-                        {"id": "factory", "kind": "factory", "position": [16, 16]},
-                        {"id": "enemy", "kind": "factory", "owner": "enemy", "position": [28, 16]},
-                        {
-                            "id": "enemy_unit",
-                            "kind": "scout",
-                            "owner": "enemy",
-                            "position": [30.5, 24.5],
-                        },
-                    ],
-                }
+            scenario_map(
+                "pointer",
+                "Pointer",
+                (80, 80),
+                [
+                    placement("builder", "builder", 8.5, 10.5),
+                    placement("tank", "light_tank", 10.5, 10.5),
+                    placement("unit", "scout", 20.6, 17.5),
+                    placement("factory", "factory", 16, 16),
+                    placement("enemy", "factory", 28, 16, owner="enemy"),
+                    placement("enemy_unit", "scout", 30.5, 24.5, owner="enemy"),
+                ],
             )
         )
     )

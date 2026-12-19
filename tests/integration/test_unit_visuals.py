@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pygame
 import pytest
+from tests.maps import placement, scenario_map
 
 from airts.contracts.commands import (
     MoveCommand,
@@ -23,7 +24,6 @@ from airts.presentation.visuals.facing import heading
 from airts.presentation.visuals.gpu import ENTITY_FLOATS
 from airts.simulation import Simulation
 from airts.world.entities import Entity
-from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
 
@@ -44,20 +44,7 @@ def visual_app(*, enemy: bool = False) -> AirtsApp:
                 },
             ]
         )
-    return AirtsApp(
-        Simulation(
-            load_map_data(
-                {
-                    "id": "visual-facing",
-                    "name": "Visual facing",
-                    "width": 36,
-                    "height": 24,
-                    "terrain": {"default": "grass"},
-                    "entities": entities,
-                }
-            )
-        )
-    )
+    return AirtsApp(Simulation(scenario_map("visual-facing", "Visual facing", (36, 24), entities)))
 
 
 def test_motion_facing_stays_after_stop_and_passive_displacement() -> None:
@@ -112,18 +99,14 @@ def working_builder_app(position: Point | None = None) -> AirtsApp:
     position = position if position is not None else Point(8.5, 14)
     app = AirtsApp(
         Simulation(
-            load_map_data(
-                {
-                    "id": "working-facing",
-                    "name": "Working facing",
-                    "width": 36,
-                    "height": 28,
-                    "terrain": {"default": "grass"},
-                    "entities": [
-                        {"id": "builder", "kind": "builder", "position": [position.x, position.y]},
-                        {"id": "factory", "kind": "factory", "position": [12, 12]},
-                    ],
-                }
+            scenario_map(
+                "working-facing",
+                "Working facing",
+                (36, 28),
+                [
+                    placement("builder", "builder", position.x, position.y),
+                    placement("factory", "factory", 12, 12),
+                ],
             )
         )
     )

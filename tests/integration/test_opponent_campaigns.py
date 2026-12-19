@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from tests.integration.opponent_scenarios import campaign_army, fragmented_army
+from tests.integration.scenarios import save_document
 
-from airts.adapters.persistence import MATCH_SAVE_SCHEMA, load_simulation_data
+from airts.adapters.persistence import load_simulation_data
 from airts.adapters.replay import capture_replay, load_replay_data, run_replay
 from airts.contracts.commands import MoveCommand
 from airts.contracts.spatial import Point
@@ -75,7 +76,7 @@ def test_army_missions_restore_from_saved_squads_without_serializing_caches() ->
     state = original.export_state()
     assert "field_armies" not in state["opponents"]["ai"]
     restored = load_simulation_data(
-        {"schema": MATCH_SAVE_SCHEMA, "map": original.game_map.to_dict(), "state": state},
+        save_document(original, state=state),
         record_history=False,
     )
     assert not restored.opponents["ai"].field_armies

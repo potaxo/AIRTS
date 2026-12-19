@@ -34,7 +34,7 @@ def _recovery_regions(
     bucket_size: float,
     scratch: IntArray,
     work: IntArray,
-) -> tuple[IntArray, IntArray, IntArray, IntArray, BoolArray, int]:
+) -> tuple[IntArray, IntArray, IntArray, BoolArray, int]:
     """Identify compatible destination regions and their stable opening request.
 
     Goal adjacency, rather than a transient physical union, owns the return
@@ -46,59 +46,63 @@ def _recovery_regions(
     incompatible = np.zeros(size, dtype=np.bool_)
     checks = 0
     maximum_radius, maximum_step = float(radii.max()), float(speeds.max())
-    # Identical, no-larger destination discs have identical or contained graph
-    # neighborhoods. One witnessed query suffices, including conflicting goals.
-    witnesses = np.full(size, -1, dtype=np.int64)
-    for key in range(size):
-        if not stationary[key]:
+    # Only a region with a live ticket can open a corridor or change status.
+    # Flood from those requests through *all* adjacent stationary destinations,
+    # including unticketed bridges. Retain the minimum ID as the region root.
+    queued = np.zeros(size, dtype=np.bool_)
+    covered = np.zeros(size, dtype=np.bool_)
+    queue = np.empty(size, dtype=np.int64)
+    for start in range(size):
+        if tickets[start] < 0 or strong[start] or not stationary[start] or queued[start]:
             continue
-        witness = witnesses[key]
-        if witness != -1:
-            first, second = _root(parents, key), _root(parents, witness)
-            root, joined = min(first, second), max(first, second)
-            parents[joined] = root
-            incompatible[root] = incompatible[first] or incompatible[second]
-            continue
-        neighbors = _neighbors(
-            goals[key, 0],
-            goals[key, 1],
-            radii[key] + maximum_radius + (speeds[key] + maximum_step) * 0.25 + 1e-6,
-            goals,
-            goal_heads,
-            goal_links,
-            columns,
-            rows,
-            bucket_size,
-            scratch,
-        )
-        work[0] += neighbors - 1
-        for index in range(neighbors):
-            other = scratch[index]
-            if other == key or not stationary[other]:
+        queue[0], queued[start] = start, True
+        root, cursor, end = start, 0, 1
+        conflict = False
+        while cursor < end:
+            key = queue[cursor]
+            cursor += 1
+            if covered[key]:
                 continue
-            checks += 1
-            work[2] += 1
-            dx, dy = goals[key, 0] - goals[other, 0], goals[key, 1] - goals[other, 1]
-            squared = dx * dx + dy * dy
-            if (
-                squared
-                > (radii[key] + radii[other] + (speeds[key] + speeds[other]) * 0.25 + 1e-6) ** 2
-            ):
-                continue
-            first, second = _root(parents, key), _root(parents, other)
-            root, joined = min(first, second), max(first, second)
-            parents[joined] = root
-            incompatible[root] = (
-                incompatible[first]
-                or incompatible[second]
-                or (squared < (radii[key] + radii[other]) ** 2 - 1e-9)
+            neighbors = _neighbors(
+                goals[key, 0],
+                goals[key, 1],
+                radii[key] + maximum_radius + (speeds[key] + maximum_step) * 0.25 + 1e-6,
+                goals,
+                goal_heads,
+                goal_links,
+                columns,
+                rows,
+                bucket_size,
+                scratch,
             )
-            if (
-                other > key
-                and squared == 0.0
-                and radii[other] + speeds[other] * 0.25 <= radii[key] + speeds[key] * 0.25
-            ):
-                witnesses[other] = key
+            work[0] += neighbors - 1
+            for index in range(neighbors):
+                other = scratch[index]
+                if other == key or not stationary[other]:
+                    continue
+                checks += 1
+                work[2] += 1
+                dx, dy = goals[key, 0] - goals[other, 0], goals[key, 1] - goals[other, 1]
+                squared = dx * dx + dy * dy
+                if (
+                    squared
+                    > (radii[key] + radii[other] + (speeds[key] + speeds[other]) * 0.25 + 1e-6) ** 2
+                ):
+                    continue
+                conflict = conflict or squared < (radii[key] + radii[other]) ** 2 - 1e-9
+                if not queued[other]:
+                    queue[end], queued[other] = other, True
+                    end += 1
+                    root = min(root, other)
+                # A coincident no-larger destination has no additional neighbors.
+                if (
+                    squared == 0.0
+                    and radii[other] + speeds[other] * 0.25 <= radii[key] + speeds[key] * 0.25
+                ):
+                    covered[other] = True
+        incompatible[root] = conflict
+        for index in range(end):
+            parents[queue[index]] = root
     member_heads = np.full(size, -1, dtype=np.int64)
     member_links = np.full(size, -1, dtype=np.int64)
     leaders = np.full(size, -1, dtype=np.int64)
@@ -106,7 +110,6 @@ def _recovery_regions(
     joint_probe = np.zeros(size, dtype=np.bool_)
     direct = np.ones(size, dtype=np.bool_)
     for key in range(size):
-        parents[key] = _root(parents, key)
         root = parents[key]
         member_links[key], member_heads[root] = member_heads[root], key
         pending[root] = pending[root] or recovering[key]
@@ -194,7 +197,7 @@ def _recovery_regions(
                 ):
                     leaders[root] = member
                 member = member_links[member]
-    return parents, modes, leaders, member_links, joint_probe, checks
+    return parents, modes, leaders, joint_probe, checks
 
 
 @compile_collision

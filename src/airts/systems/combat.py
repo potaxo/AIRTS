@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil, floor, isclose
-from operator import attrgetter
-from struct import Struct
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+import airts._native as _native
 from airts.contracts.automations import (
     AutomationKind,
     AutomationStatus,
@@ -57,7 +56,19 @@ class _AttackRouteBudget:
         self.cells -= len(path.cells)
 
 
-_SIGHT = Struct("=4d")
+# Adjacent cells extend by at most one tile from either edge of the
+# footprint. This conservative bound includes fractional unit origins.
+_INTERACTION_LIMIT_SQUARED = {
+    kind: 2.0 * (max(kind.profile.footprint) + 1) ** 2 for kind in EntityKind
+}
+
+
+def _stop_to_fire(entity: Entity) -> None:
+    if entity.path or entity.move_target is not None:
+        entity.path.clear()
+        entity.move_target = None
+        movement.reset_movement_liveness(entity)
+    entity.state = UnitState.ATTACKING
 
 
 def drive_combat(
@@ -105,93 +116,66 @@ def drive_combat(
         owner: tuple(other for other in groups if simulation.are_hostile(other, owner))
         for owner in groups
     }
-    locks: dict[str, dict[str, tuple[Entity, Point]]] = defaultdict(dict)
-    indices: dict[str, list[int]] = defaultdict(list)
-    radii: dict[str, list[float]] = defaultdict(list)
-    keys = list(map(attrgetter("entity_id"), ordered_entities))
+    locks: dict[str, dict[str, tuple[Entity, Point, float]]] = defaultdict(dict)
+    keys: list[str] = []
     profiles = {kind: kind.profile for kind in EntityKind}
-    rows = np.empty((len(keys), 4), dtype=np.float64)
-    pack = _SIGHT.pack_into
-    for index, entity in enumerate(ordered_entities):
-        key = entity.entity_id
-        owner = entity.owner_id
-        profile = profiles[entity.kind]
-        point = entity.position if profile.movement_speed is not None else entity.selection_position
-        pack(rows, index * _SIGHT.size, point.x, point.y, profile.vision_range, labels[owner])
-        if profile.attack_damage <= 0 or entity.construction_progress is not None:
-            continue
-        cooldown = entity.attack_cooldown
-        if cooldown > 0:
-            cooldown -= 1
-            entity.attack_cooldown = cooldown
+    rows = np.empty((len(ordered_entities), 4), dtype=np.float64)
+    radii = np.empty(len(ordered_entities), dtype=np.float64)
+
+    def resolve(entity: Entity) -> tuple[Entity, Point, float] | None:
         target_id = entity.attack_target_id
-        pursuing = entity.pursue_target
-        attack_range = profile.attack_range
-        lock = None
-        if target_id is not None:
-            lock = locks[owner].get(target_id)
-            if lock is None:
-                candidate = entities.get(target_id)
-                if candidate is not None and candidate.owner_id in hostiles[owner]:
-                    lock = locks[owner][target_id] = candidate, candidate.selection_position
-                else:
-                    entity.attack_target_id = None
-                    if candidate is not None and entity.attack_gather_point is not None:
-                        entity.attack_gather_point = candidate.selection_position
-        if pursuing and lock is None:
-            entity.pursue_target = pursuing = False
-        if not pursuing and profile.combat_support:
-            supporters[owner].append(entity)
-        if lock is not None:
-            target, center = lock
-            if entity.attack_gather_point is not None:
-                entity.attack_gather_point = center
-            range_squared = attack_range * attack_range
-            dx, dy = point.x - center.x, point.y - center.y
-            if dx * dx + dy * dy <= range_squared:
-                if pursuing and entity.formation_leg is None:
-                    if entity.path or entity.move_target is not None:
-                        entity.path.clear()
-                        entity.move_target = None
-                        movement.reset_movement_liveness(entity)
-                    entity.state = UnitState.ATTACKING
-                if not cooldown and (pursuing or not _awaiting_attack(entity)):
-                    firing_targets[key] = target
-                continue
-            if not pursuing:
-                entity.attack_target_id = None
-            elif entity.formation_leg is None and (
-                not entity.path
-                or (
-                    entity.route_ticks >= simulation.TICKS_PER_SECOND
-                    and entity.move_target is not None
-                    and _squared_distance(entity.move_target, center) > range_squared
-                )
-            ):
-                if (int(point.x), int(point.y)) not in _interaction_cells(
-                    simulation, target, interaction_cache
-                ):
-                    route_groups[target.entity_id, attack_range].append(index)
-        if (pursuing and cooldown) or (not pursuing and _awaiting_attack(entity)):
-            continue
-        indices[owner].append(index)
-        radii[owner].append(attack_range)
+        assert target_id is not None
+        candidate = entities.get(target_id)
+        if candidate is not None and candidate.owner_id in hostiles[entity.owner_id]:
+            lock = locks[entity.owner_id][target_id] = (
+                candidate,
+                candidate.selection_position,
+                _INTERACTION_LIMIT_SQUARED[candidate.kind],
+            )
+            return lock
+        entity.attack_target_id = None
+        if candidate is not None and entity.attack_gather_point is not None:
+            entity.attack_gather_point = candidate.selection_position
+        return None
+
+    queries_pending = _native.combat(
+        ordered_entities,
+        profiles,
+        labels,
+        rows,
+        simulation.TICKS_PER_SECOND,
+        locks,
+        resolve,
+        _stop_to_fire,
+        OrderKind.ATTACK,
+        lambda target: _interaction_cells(simulation, target, interaction_cache),
+        supporters,
+        firing_targets,
+        route_groups,
+        keys,
+        radii,
+    )
     group_numbers = rows[:, 3].astype(np.int64)
-    if indices:
+    if queries_pending:
         owner_index = simulation._combat_index
         if owner_index is None:
             owner_index = GroupedSpatialIndex()
             simulation._combat_index = owner_index
         owner_index.refresh(keys, groups, rows, group_numbers)
-        for owner, selected in indices.items():
+        for owner, label in labels.items():
             if not hostiles[owner]:
                 continue
+            selected = np.flatnonzero((group_numbers == label) & (radii >= 0))
+            if not len(selected):
+                continue
             queries = rows[selected, :3]
-            queries[:, 2] = radii[owner]
+            queries[:, 2] = radii[selected]
             nearest_enemies.update(
                 (keys[i], candidate)
                 for i, candidate in zip(
-                    selected, owner_index.nearest_many_array(queries, hostiles[owner]), strict=True
+                    selected.tolist(),
+                    owner_index.nearest_many_array(queries, hostiles[owner]),
+                    strict=True,
                 )
                 if candidate is not None
             )
@@ -416,14 +400,6 @@ def _drive_formation_attacks(
             movement.start_path(
                 simulation, entity, destination, route, "formation_attack", UnitState.ATTACKING
             )
-
-
-def _awaiting_attack(entity: Entity) -> bool:
-    return (
-        not entity.path
-        and bool(entity.order_queue)
-        and entity.order_queue[0].kind is OrderKind.ATTACK
-    )
 
 
 def _join_nearby_combat(
@@ -676,12 +652,6 @@ def finish_projectile(simulation: Simulation, projectile: Projectile) -> None:
             ),
         )
     )
-
-
-def _squared_distance(first: Point, second: Point) -> float:
-    offset_x = first.x - second.x
-    offset_y = first.y - second.y
-    return offset_x * offset_x + offset_y * offset_y
 
 
 def _route_attack_group(
