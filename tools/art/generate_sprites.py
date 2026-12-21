@@ -40,6 +40,34 @@ def plate(surface: pygame.Surface, box: tuple[int, int, int, int], shade: int = 
     rect(surface, shade, (x + 2, y + 2, w - 4, h - 4))
     rect(surface, LIGHT, (x + 2, y + 2, w - 4, 2))
     rect(surface, EDGE, (x + 2, y + h - 4, w - 4, 2))
+    if w >= 9 and h >= 9:
+        # Sunward lip, recessed right edge and corner fasteners.
+        rect(surface, WHITE, (x + 2, y + 2, 1, h - 5))
+        rect(surface, STEEL, (x + w - 4, y + 3, 2, h - 7))
+        rect(surface, WHITE, (x + 3, y + 2, w // 2, 1))
+    if w >= 15 and h >= 12:
+        for corner in (x + 3, x + w - 5):
+            for row in (y + 3, y + h - 6):
+                rect(surface, TRACK, (corner, row, 2, 2))
+                rect(surface, WHITE, (corner, row, 1, 1))
+
+
+def louvers(surface: pygame.Surface, x: int, y: int, width: int, count: int) -> None:
+    rect(surface, INK, (x, y, width, count * 3 + 1))
+    for i in range(count):
+        rect(surface, STEEL, (x + 1, y + 1 + i * 3, width - 2, 1))
+        rect(surface, EDGE, (x + 1, y + 2 + i * 3, width - 2, 1))
+
+
+def hazard_stripe(surface: pygame.Surface, x: int, y: int, count: int) -> None:
+    rect(surface, TRACK, (x, y, count * 5 + 2, 5))
+    for i in range(count):
+        start = x + 5 * i + 1
+        polygon(
+            surface,
+            LIGHT,
+            [(start, y + 3), (start + 2, y + 1), (start + 4, y + 1), (start + 2, y + 3)],
+        )
 
 
 def tracks(
@@ -51,6 +79,9 @@ def tracks(
         for y in range(top + 3, top + height - 2, 5):
             rect(surface, EDGE, (x + 1, y, width - 2, 2))
             rect(surface, STEEL, (x + 1, y, 1, 2))
+            rect(surface, LIGHT, (x + 2, y, width - 4, 1))
+        rect(surface, LIGHT, (x + 1, top + 1, width - 2, 2))
+        rect(surface, STEEL, (x + 1, top + height - 3, width - 2, 2))
 
 
 def artillery_barrel(surface: pygame.Surface, *, light: bool) -> None:
@@ -105,6 +136,12 @@ def mobile(kind: EntityKind, weapon: bool) -> pygame.Surface:
                 else [(17, 21), (21, 17), (28, 17), (32, 22), (30, 31), (19, 31)],
             )
             plate(surface, (17, 20, 15 if heavy else 13, 12), ARMOR)
+            rect(surface, EDGE, (21, 15, 6, 4))
+            rect(surface, WHITE, (22, 15, 2, 4))
+            for x in (15, 31) if heavy else (17, 29):
+                rect(surface, STEEL, (x, 22, 3, 7))
+                rect(surface, LIGHT, (x, 22, 2, 4))
+            rect(surface, INK, (21, 22, 7, 6))
         rect(surface, WHITE, (22, 23, 5, 4))
     elif kind is EntityKind.SCOUT:
         for x in (10, 32):
@@ -115,6 +152,11 @@ def mobile(kind: EntityKind, weapon: bool) -> pygame.Surface:
         plate(surface, (17, 12, 15, 27), ARMOR)
         rect(surface, LIGHT, (21, 8, 7, 6))
         rect(surface, TRACK, (20, 15, 10, 4))
+        for x in (11, 33):
+            for y in (14, 31):
+                rect(surface, LIGHT, (x, y, 4, 2))
+        rect(surface, WHITE, (20, 15, 4, 1))
+        louvers(surface, 20, 29, 9, 1)
         rect(surface, WHITE, (22, 24, 5, 5))
         rect(surface, WHITE, (19, 34, 3, 2))
         rect(surface, WHITE, (27, 34, 3, 2))
@@ -132,8 +174,7 @@ def mobile(kind: EntityKind, weapon: bool) -> pygame.Surface:
         rect(surface, LIGHT, (25, 4, 14, 2))
         rect(surface, LIGHT, (24, 0, 3, 7))
         rect(surface, LIGHT, (37, 0, 3, 7))
-        for x in (18, 24, 30):
-            rect(surface, TRACK, (x, 34, 2, 4))
+        hazard_stripe(surface, 16, 33, 3)
     elif kind is EntityKind.LIGHT_ARTILLERY:
         tracks(surface, 10, 32, 17, 25, 6)
         plate(surface, (16, 16, 16, 26), STEEL)
@@ -176,7 +217,7 @@ def mobile(kind: EntityKind, weapon: bool) -> pygame.Surface:
         )
         plate(surface, (11, 8, 26, 35) if heavy else (14, 11, 20, 29), ARMOR)
         rect(surface, LIGHT, (14 if heavy else 17, 11 if heavy else 14, 20 if heavy else 14, 5))
-        rect(surface, TRACK, (15 if heavy else 18, 35 if heavy else 33, 18 if heavy else 12, 4))
+        louvers(surface, 15 if heavy else 18, 34 if heavy else 32, 18 if heavy else 12, 2)
         for x in (14, 30) if heavy else (16, 29):
             rect(surface, WHITE, (x, 18, 3, 2))
         if heavy:
@@ -217,6 +258,8 @@ def building(kind: EntityKind, weapon: bool) -> pygame.Surface:
             [(19, 11), (45, 11), (55, 21), (55, 46), (46, 55), (18, 55), (9, 46), (9, 21)],
         )
         plate(surface, (16, 19, 33, 31), STEEL)
+        for x in (12, 45):
+            louvers(surface, x, 28, 7, 4)
         for x, y in ((11, 23), (49, 23), (11, 44), (49, 44)):
             rect(surface, WHITE, (x, y, 4, 4))
     else:
@@ -224,6 +267,11 @@ def building(kind: EntityKind, weapon: bool) -> pygame.Surface:
         for x in (5, 54):
             for y in (9, 54):
                 rect(surface, LIGHT, (x, y, 5, 5))
+                rect(surface, TRACK, (x + 1, y + 1, 3, 3))
+        for x in (6, 55):
+            for y in range(16, 51, 7):
+                rect(surface, TRACK, (x, y, 3, 5))
+                rect(surface, ARMOR, (x, y, 3, 1))
         if kind is EntityKind.FACTORY:
             polygon(
                 surface,
@@ -247,7 +295,12 @@ def building(kind: EntityKind, weapon: bool) -> pygame.Surface:
             rect(surface, INK, (19, 39, 27, 18))
             for x in range(21, 46, 5):
                 rect(surface, STEEL, (x, 41, 3, 14))
+            for x in (11, 45):
+                louvers(surface, x, 32, 8, 6)
+            hazard_stripe(surface, 19, 37, 5)
             rect(surface, WHITE, (28, 32, 9, 5))
+            for x in (11, 26, 41):
+                polygon(surface, STEEL, [(x, 15), (x + 8, 11), (x + 8, 17), (x, 17)])
             plate(surface, (48, 3, 9, 17), STEEL)
         elif kind is EntityKind.REPAIR_HUB:
             plate(surface, (10, 13, 44, 41), ARMOR)
@@ -270,6 +323,12 @@ def building(kind: EntityKind, weapon: bool) -> pygame.Surface:
             rect(surface, LIGHT, (8, 3, 2, 24))
             rect(surface, WHITE, (3, 4, 14, 3))
             plate(surface, (25, 48, 15, 11), STEEL)
+            for x in (10, 47):
+                louvers(surface, x, 29, 7, 6)
+                rect(surface, WHITE, (x + 2, 22, 3, 4))
+            polygon(surface, ARMOR, [(23, 33), (31, 34), (39, 33), (32, 40)])
+            rect(surface, WHITE, (30, 30, 5, 5))
+            louvers(surface, 27, 50, 11, 2)
         elif kind is EntityKind.RESOURCE_GENERATOR:
             plate(surface, (10, 38, 44, 17), STEEL)
             plate(surface, (17, 13, 31, 33), ARMOR)
@@ -282,6 +341,7 @@ def building(kind: EntityKind, weapon: bool) -> pygame.Surface:
             rect(surface, INK, (44, 17, 13, 6))
             rect(surface, LIGHT, (45, 18, 12, 3))
             rect(surface, WHITE, (30, 30, 6, 6))
+            hazard_stripe(surface, 18, 46, 5)
         elif kind is EntityKind.MATTER_SYNTHESIZER:
             polygon(surface, INK, [(32, 5), (55, 31), (32, 57), (9, 31)])
             polygon(surface, ARMOR, [(32, 9), (51, 31), (32, 53), (13, 31)])

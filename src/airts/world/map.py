@@ -366,8 +366,10 @@ class OccupancyGrid:
     def __init__(self, width: int, height: int) -> None:
         self.width = width
         self.height = height
-        self._cells: dict[Cell, set[str]] = {}
-        self._entity_cells: dict[str, frozenset[Cell]] = {}
+        # Use a flat cell number and one ID for the usual one-to-one mapping.
+        # Only shared cells and multi-cell footprints need containers.
+        self._cells: dict[int, str | set[str]] = {}
+        self._entity_cells: dict[str, int | frozenset[Cell]] = {}
 
     def place(
         self,
@@ -389,62 +391,98 @@ class OccupancyGrid:
         previous = self._entity_cells.get(entity_id)
         if previous is None:
             raise OccupancyError(f"entity is not placed: {entity_id}")
-        if previous == cells:
+        if self.cells_for(entity_id) == cells:
             return
         self._validate_available(entity_id, cells, allowed_conflicts)
         self._clear_cells(entity_id, previous)
         self._set_cells(entity_id, cells)
+
+    def _move_footprint(self, entity: Entity, position: Point, bodies: list[Entity]) -> None:
+        """Validate irregular crossings and report conflicts before committing a move."""
+        self.move(
+            entity.entity_id,
+            footprint_cells(entity.kind, position),
+            frozenset(unit.entity_id for unit in bodies),
+        )
 
     def remove(self, entity_id: str) -> None:
         cells = self._entity_cells.pop(entity_id, None)
         if cells is not None:
             self._clear_cells(entity_id, cells)
 
-    def _clear_cells(self, entity_id: str, cells: frozenset[Cell]) -> None:
-        for cell in cells:
-            occupants = self._cells[cell]
-            occupants.remove(entity_id)
-            if not occupants:
-                del self._cells[cell]
+    def _add(self, index: int, key: str) -> None:
+        group = self._cells.get(index)
+        if group is None:
+            self._cells[index] = key
+        elif isinstance(group, str):
+            self._cells[index] = {group, key}
+        else:
+            group.add(key)
+
+    def _discard(self, index: int, key: str) -> None:
+        group = self._cells[index]
+        if isinstance(group, str):
+            del self._cells[index]
+        else:
+            group.remove(key)
+            if len(group) == 1:
+                self._cells[index] = group.pop()
+
+    def _clear_cells(self, entity_id: str, cells: int | frozenset[Cell]) -> None:
+        if isinstance(cells, int):
+            self._discard(cells, entity_id)
+        else:
+            for x, y in cells:
+                self._discard(y * self.width + x, entity_id)
 
     def occupants(self, cell: Cell) -> frozenset[str]:
-        return frozenset(self._cells.get(cell, ()))
+        x, y = cell
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return frozenset()
+        group = self._cells.get(y * self.width + x)
+        if group is None:
+            return frozenset()
+        return frozenset((group,)) if isinstance(group, str) else frozenset(group)
 
     def spawn_blockers(
         self,
         entities: dict[str, Entity],
         radii: dict[EntityKind, float],
-        choices: tuple[tuple[Cell, tuple[Cell, ...]], ...],
+        choices: tuple[Cell, ...],
         obstacles: BoolArray,
         radius: float,
+        reach: float,
         first_only: bool,
     ) -> tuple[Cell | None, list[Entity], int]:
+        if obstacles.shape != (self.height, self.width):
+            raise ValueError("obstacle and occupancy grid sizes differ")
         return _native.spawn_blockers(
-            self._cells, entities, radii, choices, obstacles, radius, first_only
+            self._cells, entities, radii, choices, obstacles, radius, reach, first_only
         )
 
     def occupants_in(self, left: int, top: int, right: int, bottom: int) -> set[str]:
         """Collect distinct IDs in a half-open cell rectangle, clipped to the map."""
-        ids: set[str] = set()
-        columns = range(max(0, left), min(self.width, right))
-        for y in range(max(0, top), min(self.height, bottom)):
-            for x in columns:
-                if occupants := self._cells.get((x, y)):
-                    ids.update(occupants)
-        return ids
+        return _native.occupants_in(self._cells, self.width, self.height, left, top, right, bottom)
 
     def cells_for(self, entity_id: str) -> frozenset[Cell]:
-        return self._entity_cells.get(entity_id, frozenset())
+        cells = self._entity_cells.get(entity_id)
+        if isinstance(cells, int):
+            return frozenset(((cells % self.width, cells // self.width),))
+        return cells if cells is not None else frozenset()
 
     def blocked_cells(self, excluding: frozenset[str] = frozenset()) -> frozenset[Cell]:
         return frozenset(
-            cell for cell, occupants in self._cells.items() if occupants.difference(excluding)
+            (index % self.width, index // self.width)
+            for index, group in self._cells.items()
+            if (group not in excluding if isinstance(group, str) else not group <= excluding)
         )
 
     def snapshot(self) -> dict[str, list[list[int]]]:
         return {
-            entity_id: [[x, y] for x, y in sorted(cells, key=lambda cell: (cell[1], cell[0]))]
-            for entity_id, cells in sorted(self._entity_cells.items())
+            key: [
+                [x, y] for x, y in sorted(self.cells_for(key), key=lambda cell: (cell[1], cell[0]))
+            ]
+            for key in sorted(self._entity_cells)
         }
 
     def _validate_available(
@@ -459,7 +497,7 @@ class OccupancyGrid:
             if not (0 <= cell[0] < self.width and 0 <= cell[1] < self.height):
                 raise OccupancyError(f"cell outside occupancy grid: {cell}")
             conflict = None
-            for occupant_id in self._cells.get(cell, ()):
+            for occupant_id in self.occupants(cell):
                 if occupant_id != entity_id and occupant_id not in allowed_conflicts:
                     if conflict is None or occupant_id < conflict:
                         conflict = occupant_id
@@ -467,6 +505,12 @@ class OccupancyGrid:
                 raise OccupancyError(f"cell {cell} is occupied by {conflict}")
 
     def _set_cells(self, entity_id: str, cells: frozenset[Cell]) -> None:
-        self._entity_cells[entity_id] = cells
-        for cell in cells:
-            self._cells.setdefault(cell, set()).add(entity_id)
+        if len(cells) == 1:
+            ((x, y),) = cells
+            index = y * self.width + x
+            self._entity_cells[entity_id] = index
+            self._add(index, entity_id)
+        else:
+            self._entity_cells[entity_id] = cells
+            for x, y in cells:
+                self._add(y * self.width + x, entity_id)

@@ -371,8 +371,16 @@ def assign_produced_patroller(
     if entity_id not in patrol.entity_ids:
         patrol.entity_ids.append(entity_id)
     parameters_for_patrol = patrol_parameters(patrol)
-    parameters_for_patrol.waypoint_indices[entity_id] = (len(patrol.entity_ids) - 1) % len(
-        parameters_for_patrol.waypoints
-    )
+    count = len(patrol.entity_ids)
+    if parameters_for_patrol.uses_corner_quadrants and parameters_for_patrol.uses_lanes(count):
+        parameters_for_patrol.waypoint_indices.update(
+            automation_runtime.initial_patrol_indices(
+                simulation, parameters_for_patrol, (entity_id,), group_size=count
+            )
+        )
+    else:
+        parameters_for_patrol.waypoint_indices[entity_id] = (count - 1) % len(
+            parameters_for_patrol.waypoints
+        )
     automation_assignments.assign(simulation, entity_id, patrol)
     automation_runtime.initialize_runtime_entity(simulation, patrol, entity_id)

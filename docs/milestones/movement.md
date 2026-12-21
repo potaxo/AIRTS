@@ -23,8 +23,13 @@ owns measured workloads. Preserve these outcomes when replacing routing or conta
 - Preserve per-unit FIFO tails, even for repeated goals. Dispatch ready attacks by owner and target
   without skipping preceding work. Invalid targets produce order_skipped. Blocked movement waits
   with diagnostics. Stop, Hold and ordinary replacements clear queues. A destroyed attack target
-  releases pending work first. With no tail, ordinary attackers gather at the last known position
-  and strict cohorts retain their layout. Patrol and defense resume their assignments.
+  releases pending work first. Strict cohorts retain their layout without a tail. Patrol and
+  defense resume their assignments. Other direct pursuers without a tail lose the lock and
+  continue toward the final center, retaining routes that end in weapon range. Route missing
+  or stale approaches under the same rotating pursuit budget, even when no enemies remain.
+  In range, stop in Standby. Allow fire in place and passive displacement, without recruiting
+  these units into support. A replacement order takes over immediately. Orders appended during
+  the approach wait until arrival. Incidental fire cannot redirect the approach.
 - Rotate route admission. Direct movement precedes background work. Ordinary patrol and defense
   use up to 16 routes per controller within 32 global automation claims. Gathering defense can
   use all 32. Prioritize front ranks. Continue combat for all members after route exhaustion.
@@ -32,14 +37,29 @@ owns measured workloads. Preserve these outcomes when replacing routing or conta
   32,768 materialized cells and 8,192 expansions. Allow 1,024 attempts for the first two ticks
   following player attack control. Finish admitted searches before deferring cold work. Rotate
   groups and members. Keep cached routes usable. Never discard intent to meet a budget.
+  In matches with at least 4,096 entities, leave new pursuit field expansions off scheduled
+  AI tactical ticks unless fresh player attack control needs a response. Keep direct paths,
+  settled paths and weapons available. Rotate ordinary groups and followers by eligible
+  search turns so the same target cannot repeatedly miss its opportunity.
 
 ## Patrol, defense and combat
 
-Patrols distribute entry among nearby waypoints. Rectangles follow corners clockwise, points an
-inscribed clockwise square and irregular regions their clockwise outline. Open lines reverse at
-ends and prefer the traveler's right. Closed lines cycle in authored order. Accept reachable
-body-clear approaches inside arrival areas, even beside blocked waypoints. Congestion skips require
-a stall, nearby contact or bodies, static clearance and a diagnostic. Replan static obstructions.
+Rectangles follow corners clockwise, points an inscribed clockwise square and irregular regions
+their clockwise outline. Open lines reverse at ends and prefer the traveler's right. Closed lines
+cycle in authored order. Accept reachable body-clear approaches inside arrival areas, even beside
+blocked waypoints. Congestion skips require a stall, nearby contact or bodies, static clearance
+and a diagnostic. Replan static obstructions.
+
+At 16 members and above, two-endpoint shuttles use parallel return lanes and large rectangular
+loops enter along the facing edge in travel order. This includes point patrols with all four
+corners in bounds and reinforcements joining those loops. Carry lateral spacing into the next
+turn, allowing wider paths around very small targets within the group's arrival disks. Turn near
+the assigned approach or across the corresponding corner diagonal inside the disk. Overlapping
+arrival disks alone cannot advance the cursor. A stalled lane with an assigned destination can
+skip for congestion only within 90% of the arrival radius of that destination, even if several
+corner disks overlap. Use the shared reachable approaches when a lane
+is obstructed. Other patrols balance entry among nearby waypoints. Rotate large patrol admission
+by one batch each tick with a one-member shift per rotation. Keep the same route budgets.
 
 Armed patrollers engage the nearest visible hostile within their rules. Builders interrupt for
 nearby damaged completed owned buildings. Resume the interrupted leg when finished or beyond the
@@ -49,10 +69,17 @@ Line defense spans the frontage, adding parallel ranks and aisles as needed. Are
 stations. Point and area gathering stay compact. Production polygons gather. Validate body
 clearance for actual and future arrivals. Retain unique same-owner stations across shared targets,
 reinforcements, casualties, recovery and emergency repair. Keep safe assignments when regrouping.
+Settled defenders remain eligible for threats and group retaliation. Only members needing
+a response, a return route or a state change enter the distance-ordered dispatch pass.
 
-Opportunistic fire preserves movement. Ordinary explicit pursuit stops in range and prioritizes
-its target. Incidental fire cannot advance the queue. Recruit eligible nearby allies after firing,
-without cascading shots. Only idle units without pending orders and eligible patrol/defense units
+Opportunistic fire preserves movement. Explicit pursuit stops in range. Preserve the player's
+in-range focus order. Incidental fire cannot advance the queue. For each owner, count tracking
+damage still in flight and add new launches in stable shooter ID order. When that damage covers
+the target's current health, automatic and AI tracking weapons prefer the nearest hostile in
+range still needing fire, breaking ties by ID. Keep pursuit orders and routes intact. With no
+alternative, keep the weapon ready. Fixed-impact shells neither reserve nor divert this fire.
+Recruit eligible nearby allies after firing only for targets still needing damage from the
+firing owner, without cascading shots. Only idle units without pending orders and eligible patrol/defense units
 within pursuit limits can assist. Hold, paused work and repair retain control. Successful player
 orders suppress support recruitment for five simulated seconds. Rejected orders and selection
 do not restart the interval. Preserve remaining time on save.
@@ -115,7 +142,7 @@ buildings from clear positions within work range. Queue construction behind acti
 
 ## Verification owners
 
-- [Combat](../../tests/integration/test_economy_combat.py) and [artillery](../../tests/integration/test_artillery_combat.py): ordinary projectile speed, fixed impacts, splash falloff, source/target removal, casualties and save/replay continuation.
+- [Combat](../../tests/integration/test_economy_combat.py) and [artillery](../../tests/integration/test_artillery_combat.py): automatic fire allocation, focus orders, projectile speed, fixed impacts, splash falloff, source/target removal, casualties and save/replay continuation.
 - [Artillery presentation](../../tests/integration/test_artillery_presentation.py): matching software/GPU shell arcs, size, blast radius, animation and expiry without domain mutation.
 - [Movement](../../tests/integration/test_movement.py), [large-force behavior](../../tests/integration/test_large_force_behavior_regressions.py), and [overlap recovery](../../tests/integration/test_overlap_recovery.py): orders, speed, clearance, identity, extraction and progress.
 - [Hold/defense return](../../tests/integration/test_hold_recovery_capacity.py) and [continuation](../../tests/integration/test_hold_recovery_continuation.py): interrupted pressure, independent regions, original anchors, every-tick safety and settling.

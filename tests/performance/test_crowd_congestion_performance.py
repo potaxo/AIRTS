@@ -30,7 +30,6 @@ from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.spatial_index import SpatialIndex
 from airts.presentation.app import AirtsApp
 from airts.simulation import Simulation
-from airts.systems.movement import skip_crowded_waypoints
 from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
@@ -232,8 +231,9 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
     parameters = patrol_parameters(automation)
     if not point_loop:
         assert parameters.waypoints == box.points
-    starts = list(parameters.waypoint_indices.values())
-    assert [starts.count(index) for index in range(4)] == [32] * 4
+    # Units approach from the northwest. Enter through the facing edges
+    # instead of sending half the group across the center against traffic.
+    assert set(parameters.waypoint_indices.values()) == {0, 1}
 
     simulation.advance(8)
 
@@ -252,6 +252,8 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
         )
         assert destination.distance_to(parameters.waypoints[index]) <= radius + 1e-9
     visited = {key: set() for key in entity_ids}
+    sectors = {key: set() for key in entity_ids}
+    center = target.point if point_loop else box.centroid
     late_start = {}
     displaced: set[str] = set()
     for step in range(400):
@@ -265,6 +267,8 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
             assert position.distance_to(previous[key]) <= (
                 simulation.entities[key].speed * Simulation.TICK_SECONDS + 1e-8
             )
+            if step >= 200:
+                sectors[key].add((position.x > center.x, position.y > center.y))
             if step >= 200 and position.distance_to(late_start[key]) >= 1.0:
                 displaced.add(key)
         index = SpatialIndex({key: simulation.entities[key].position for key in entity_ids})
@@ -278,12 +282,7 @@ def test_tiny_patrol_area_follows_route_points_and_keeps_turning_under_crowding(
     assert automation.status is AutomationStatus.ACTIVE
     assert all(len(indices) >= 3 for indices in visited.values())
     assert displaced == set(entity_ids)
-    assert any(
-        event.event_type is EventType.MOVEMENT_BLOCKED
-        and event.details.get("reason")
-        == ("PATROL_WAYPOINT_CONGESTED" if point_loop else "PATROL_CORNER_CONGESTED")
-        for event in simulation.events.events
-    )
+    assert all(len(visited_sectors) == 4 for visited_sectors in sectors.values())
 
 
 def test_crowded_waypoint_lookahead_preserves_the_bridge_turn() -> None:
@@ -303,7 +302,7 @@ def test_crowded_waypoint_lookahead_preserves_the_bridge_turn() -> None:
         *(Point(x + 0.5, 35.5) for x in range(58, 66)),
     ]
 
-    skip_crowded_waypoints(simulation, mover)
+    simulation.advance()
 
     assert mover.path[0] == Point(57.5, 35.5)
 

@@ -153,10 +153,14 @@ def test_patrol_visits_nearby_areas_when_exact_vertices_are_blocked(
 
 
 @pytest.mark.parametrize("rectangle", [False, True], ids=["line", "rectangle"])
-def test_blocked_patrol_regions_modify_save_and_replay(tmp_path: Path, rectangle: bool) -> None:
-    simulation, ids, route = obstructed_patrol(3, "building")
-    result = simulation.execute(CreatePatrolCommand(ids, PointTarget(Point(8, 8))))
-    simulation.advance()
+@pytest.mark.parametrize("count", [3, 32])
+def test_blocked_patrol_regions_modify_save_and_replay(
+    tmp_path: Path, rectangle: bool, count: int
+) -> None:
+    simulation, ids, route = obstructed_patrol(count, "building")
+    result = simulation.execute(CreatePatrolCommand(ids, PointTarget(Point(8, 22))))
+    budget = simulation.AUTOMATION_ROUTE_BUDGET
+    simulation.advance((count + budget - 1) // budget)
     assert all(simulation.entities[key].path for key in ids)
     target = rectangle_region(Point(24.5, 15.5), Point(40.5, 27.5)) if rectangle else route
     assert simulation.execute(
@@ -267,6 +271,96 @@ def test_small_crowded_patrol_keeps_turning_without_requiring_exact_endpoint_arr
     assert simulation.automations[result.automation_id or ""].status.value == "active"
     assert all(len(indices) >= 3 for indices in visited.values())
     assert all(simulation.assignments[key] == result.automation_id for key in ids)
+
+
+@pytest.mark.parametrize("point_loop", [False, True])
+def test_stalled_corner_skip_requires_contact_and_records_the_interrupted_leg(
+    point_loop: bool,
+) -> None:
+    ids = tuple(f"u{i}" for i in range(16))
+    world = Simulation(
+        scenario_map(
+            "contact",
+            "Contact",
+            (32, 32),
+            [placement(key, "scout", 9.5 - i % 4, 11.5 - i // 4) for i, key in enumerate(ids)],
+        )
+    )
+    target = (
+        PointTarget(Point(13, 13), 2**0.5)
+        if point_loop
+        else rectangle_region(Point(12, 12), Point(14, 14))
+    )
+    result = world.execute(CreatePatrolCommand(ids, target))
+    parameters = patrol_parameters(world.automations[result.automation_id or ""])
+    # Only the first has both contact and proximity to its assigned lane end.
+    for key in ids[:3]:
+        unit = world.entities[key]
+        parameters.waypoint_indices[key] = 1
+        unit.path = [Point(unit.position.x + 1, 11.5) if key != ids[2] else Point(11.5, 11.5)]
+        unit.move_target = unit.path[0]
+        unit.no_progress_ticks = 12
+    world.entities[ids[0]].contact_wait_ticks = 1
+    world.entities[ids[2]].contact_wait_ticks = 1
+    world.advance()
+    assert parameters.waypoint_indices[ids[0]] == 2
+    assert parameters.waypoint_indices[ids[1]] == 1
+    assert parameters.waypoint_indices[ids[2]] == 1
+    assert any(
+        event.event_type is EventType.MOVEMENT_BLOCKED
+        and event.subject_id == ids[0]
+        and event.details["waypoint_index"] == 0
+        and event.details.get("reason")
+        == ("PATROL_WAYPOINT_CONGESTED" if point_loop else "PATROL_CORNER_CONGESTED")
+        for event in world.events.events
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "count"), [("short", 480), ("rectangle", 480), ("circle", 480), ("circle", 960)]
+)
+def test_large_patrol_physically_circulates_after_arrival(shape: str, count: int) -> None:
+    ids = tuple(f"u{i:04}" for i in range(count))
+    world = Simulation(
+        scenario_map(
+            "patrol_flow",
+            "Patrol circulation",
+            (132, 88),
+            [placement(key, "scout", 4.5 + i % 24, 25.5 + i // 24) for i, key in enumerate(ids)],
+        ),
+        record_history=False,
+    )
+    target: SpatialTarget = {
+        "short": PolylineTarget((Point(66, 40), Point(70, 40))),
+        "rectangle": rectangle_region(Point(56, 32), Point(80, 48)),
+        "circle": PointTarget(Point(68, 40), 1),
+    }[shape]
+    result = world.execute(CreatePatrolCommand(ids, target))
+    assert result.accepted
+    members = list(world.entities.values())
+    window = 300 if count == 480 else 600
+    world.advance(window)
+    # A cursor can keep changing in a standstill. Require physical crossings
+    # on both axes, well after the initial march from the west is over.
+    positions = np.empty((window, len(ids), 2))
+    for frame in positions:
+        world.advance()
+        assert world.automation_route_count <= Simulation.AUTOMATION_ROUTE_BUDGET
+        frame[:] = [(unit.position.x, unit.position.y) for unit in members]
+    x, y = positions.transpose(2, 0, 1)
+    if shape == "short":
+        crossed = (x.min(axis=0) < 67) & (x.max(axis=0) > 69)
+    else:
+        width, height = (8, 5) if shape == "rectangle" else (1, 1)
+        crossed = np.logical_and.reduce(
+            [
+                np.any(((x - 68) * sx > width) & ((y - 40) * sy > height), axis=0)
+                for sx in (-1, 1)
+                for sy in (-1, 1)
+            ]
+        )
+    assert crossed.mean() >= 0.95
+    assert np.all(np.linalg.norm(np.ptp(positions, axis=0), axis=1) > 1.0)
 
 
 def test_patrol_chases_beyond_weapon_range_kills_and_replays() -> None:
@@ -478,6 +572,7 @@ def test_patrol_reaction_obeys_control_and_target_removal(kind: str, control: st
     "target",
     [
         PointTarget(Point(40.5, 40.5), radius=10),
+        PointTarget(Point(40.5, 40.5), radius=1),
         PolylineTarget((Point(15, 25), Point(75, 25), Point(75, 80))),
         PolygonRegion(
             (
@@ -490,7 +585,7 @@ def test_patrol_reaction_obeys_control_and_target_removal(kind: str, control: st
             )
         ),
     ],
-    ids=["disk", "bent-route", "concave-area"],
+    ids=["disk", "local-disk", "bent-route", "concave-area"],
 )
 def test_patrol_broadphase_and_shared_queries_match_exhaustive_target_selection(
     target: SpatialTarget,

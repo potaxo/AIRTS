@@ -2,10 +2,10 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import product
-from struct import Struct
+from functools import partial
 from typing import Protocol
 
+import airts._native as _native
 from airts.contracts.spatial import Point
 from airts.presentation.palette import (
     ENTITY_COLORS,
@@ -14,36 +14,24 @@ from airts.presentation.palette import (
     TEAM_COLORS,
 )
 from airts.presentation.progress import building_progress
+from airts.presentation.ui import theme
 from airts.presentation.visuals.catalog import APPEARANCES, COMPOSITE_PATHS, SPRITE_INDICES
 from airts.presentation.visuals.facing import FacingHistory
 from airts.simulation import Simulation
 from airts.world.units.catalog import EntityKind
 
-ENTITY_FLOATS = 32
-# Position, headings and health vary per entity. Selection and layout come
-# from a fixed set of GPU-ready records per unit kind and owner color.
-_ENTITY_RECORD = Struct("=4f40s5f52s")
-_STYLE_PREFIX = Struct("=10f")
-_STYLE_TAIL = Struct("=13f")
-_PROGRESS = Struct("=2f")
-ENTITY_ATTRIBUTES = (
-    "in_centers",
-    "in_layout",
-    "in_tint",
-    "in_sprites",
-    "in_weapon_health",
-    "in_selection",
-    "in_progress",
-    "in_minimap_tint",
-)
+# Three vec4 attributes per entity. The low three bits of the style code
+# identify inspection, selection and a large selection respectively.
+ENTITY_FLOATS = 12
+ENTITY_ATTRIBUTES = ("in_centers", "in_angles", "in_status")
+STYLE_ROWS: list[tuple[float, ...]] = []
 _COLORS = {kind: (*[value / 255 for value in color], 1.0) for kind, color in ENTITY_COLORS.items()}
 _TEAM_TINTS = {team: (*[v / 255 for v in color], 1.0) for team, color in TEAM_COLORS.items()}
 
 
 @dataclass(frozen=True, slots=True)
 class _Style:
-    prefix: bytes
-    tails: tuple[bytes, ...]
+    code: int
     movable: bool
     base_health: int
 
@@ -53,44 +41,24 @@ def _entity_styles(
 ) -> dict[EntityKind, _Style]:
     styles = {}
     for kind, art in APPEARANCES.items():
-        minimum = 7.0 if kind.profile.movable else 0.0
         weapon = SPRITE_INDICES[art.weapon] if art.weapon is not None else -1
         combined = SPRITE_INDICES[COMPOSITE_PATHS[kind]] if art.weapon is not None else -1
         movable = kind.profile.movable
         width, height = kind.profile.footprint
-        tails = []
-        for large, selected, inspected in product((False, True), repeat=3):
-            if selected:
-                outline = (-1.0 if large else 1.0) if movable else 2.0
-            else:
-                outline = float(inspected and movable)
-            tails.append(
-                _STYLE_TAIL.pack(
-                    not large or inspected,
-                    width / 2,
-                    height / 2,
-                    outline,
-                    selected,
-                    -1.0,
-                    -1.0,
-                    not movable,
-                    combined,
-                    *contact,
-                )
-            )
-        styles[kind] = _Style(
-            _STYLE_PREFIX.pack(
+        styles[kind] = _Style(len(STYLE_ROWS) << 3, movable, kind.profile.max_health)
+        STYLE_ROWS.append(
+            (
                 art.size[0] / 2,
                 art.size[1] / 2,
-                minimum,
-                minimum,
+                width / 2,
+                height / 2,
                 *(tint or _COLORS[kind]),
                 SPRITE_INDICES[art.body],
                 weapon,
-            ),
-            tuple(tails),
-            movable,
-            kind.profile.max_health,
+                combined,
+                not movable,
+                *contact,
+            )
         )
     return styles
 
@@ -120,97 +88,59 @@ def pack_entities(
     view: EntityView, *, entity_ids: tuple[str, ...] | None = None
 ) -> tuple[bytes, int, int, int, bool]:
     """Upload state once, without CPU expansion into per-sprite/per-bar primitives."""
-    values = bytearray()
-    pack = _ENTITY_RECORD.pack
     simulation = view.simulation
-    selected = view.selected_entities
-    selection_offset = 4 if len(selected) > 128 else 0
-    inspected = view.inspected_entity_id
-    previous_position = view.previous_entity_positions.get
-    styles = {slot.owner_id: _MATCH_STYLES[slot.team] for slot in simulation.game_map.match_slots}
-    items = (
-        simulation.entities.items()
-        if entity_ids is None
-        else ((key, simulation.entities[key]) for key in entity_ids)
-    )
     if entity_ids is None:
         view.facing.sync(simulation)
     else:
         view.facing.seed_births(simulation, entity_ids)
-    units = buildings = selected_units = 0
-    interpolates = False
-    for key, entity in items:
-        kind = entity.kind
-        style = (
-            styles[entity.owner_id]
-            if styles
-            else (_PLAYER_STYLES if entity.owner_id == "player" else _ENEMY_STYLES)
-        )[kind]
-        movable = style.movable
-        center = entity.position if movable else entity.selection_position
-        previous = previous_position(key, center) if movable else center
-        is_selected = key in selected
-        tail = style.tails[selection_offset + 2 * is_selected + (key == inspected)]
-        if not movable and (progress := building_progress(simulation, entity)):
-            # Replace the two progress floats following the five selection floats.
-            tail = (
-                tail[:20]
-                + _PROGRESS.pack(progress[0], progress[1] if len(progress) > 1 else -1.0)
-                + tail[28:]
-            )
-        pose = view.facing.pose(key)
-        interpolates = (
-            interpolates
-            or (center is not previous and center != previous)
-            or pose.previous_body != pose.body
-            or pose.previous_weapon != pose.weapon
-        )
-        max_health = style.base_health if entity.upgrade.tier == 1 else entity.profile.max_health
-        values.extend(
-            pack(
-                center.x,
-                center.y,
-                previous.x,
-                previous.y,
-                style.prefix,
-                pose.previous_body,
-                pose.body,
-                pose.previous_weapon,
-                pose.weapon,
-                entity.health / max_health,
-                tail,
-            )
-        )
-        units += movable
-        buildings += not movable
-        selected_units += movable and is_selected
-    return bytes(values), units, buildings, selected_units, interpolates
+    return _native.entity_instances(
+        simulation.entities,
+        entity_ids,
+        view.selected_entities,
+        view.inspected_entity_id,
+        view.previous_entity_positions,
+        view.facing.pose,
+        partial(building_progress, simulation),
+        {slot.owner_id: _MATCH_STYLES[slot.team] for slot in simulation.game_map.match_slots},
+        _PLAYER_STYLES,
+        _ENEMY_STYLES,
+    )
 
 
 ENTITY_VERTEX_SHADER = """
 #version 330
 in vec4 in_centers;
-in vec4 in_layout;
-in vec4 in_tint;
-in vec4 in_sprites;
-in vec4 in_weapon_health;
-in vec4 in_selection;
-in vec4 in_progress;
-in vec4 in_minimap_tint;
+in vec4 in_angles;
+in vec4 in_status;
+uniform sampler2D entity_styles;
+uniform int minimap_mode;
 out Entity {
     vec4 centers; vec4 art; vec4 tint; vec4 sprites;
     vec4 weapon_health; vec4 selection; vec4 progress; vec4 minimap_tint;
 } entity;
 void main() {
-    entity.centers=in_centers; entity.art=in_layout; entity.tint=in_tint;
-    entity.sprites=in_sprites; entity.weapon_health=in_weapon_health;
-    entity.selection=in_selection; entity.progress=in_progress;
-    entity.minimap_tint=in_minimap_tint;
+    int code=int(in_status.w);
+    int row=minimap_mode==3 ? 0 : code>>3;
+    bool inspected=(code & 1)!=0, selected=(code & 2)!=0, large=(code & 4)!=0;
+    vec4 sizes=texelFetch(entity_styles,ivec2(0,row),0);
+    vec4 sprites=texelFetch(entity_styles,ivec2(2,row),0);
+    bool building=sprites.w>0.5;
+    float outline=selected ? (building ? 2.0 : (large ? -1.0 : 1.0))
+                           : float(inspected && !building);
+    entity.centers=in_centers;
+    entity.art=vec4(sizes.xy,vec2(building ? 0.0 : 7.0));
+    entity.tint=texelFetch(entity_styles,ivec2(1,row),0);
+    entity.sprites=vec4(sprites.xy,in_angles.xy);
+    entity.weapon_health=vec4(in_angles.zw,in_status.x,float(!large || inspected));
+    entity.selection=vec4(sizes.zw,outline,float(selected));
+    entity.progress=vec4(in_status.yz,sprites.wz);
+    entity.minimap_tint=texelFetch(entity_styles,ivec2(3,row),0);
     gl_Position=vec4(0.0,0.0,0.0,1.0);
 }
 """
 
-ENTITY_GEOMETRY_SHADER = """
+ENTITY_GEOMETRY_SHADER = (
+    """
 #version 330
 layout(points) in;
 layout(triangle_strip,max_vertices=36) out;
@@ -262,21 +192,21 @@ void main() {
     if (minimap_mode!=0) {
         if (minimap_mode==3) {
             quad(minimap_viewport.xy+minimap_viewport.zw/2.0,minimap_viewport.zw/2.0,
-                 vec4(0.0),5.0,1.0,vec4(232.0/255.0,234.0/255.0,216.0/255.0,1.0),0.0);
+                 vec4(0.0),5.0,1.0,MINIMAP_TEXT,0.0);
             return;
         }
         if ((minimap_mode==1)!=building) return;
         vec2 point=minimap_rect.xy+clamp(floor(centers.xy/world_size*minimap_rect.zw),
                    vec2(0.0),minimap_rect.zw-vec2(1.0))+vec2(0.5);
         float side=building ? 5.0:3.0;
-        if (selected.w>0.5) quad(point,vec2((side+2.0)/2.0),vec4(232.0/255.0,234.0/255.0,216.0/255.0,1.0),5.0,0.0,vec4(0.0),0.0);
+        if (selected.w>0.5) quad(point,vec2((side+2.0)/2.0),MINIMAP_TEXT,5.0,0.0,vec4(0.0),0.0);
         quad(point,vec2(side/2.0),entity[0].minimap_tint,5.0,0.0,vec4(0.0),0.0);
         return;
     }
     vec2 center=terrain_origin+mix(centers.zw,centers.xy,interpolation_alpha)*terrain_tile_size;
     vec2 size=max(art.xy*terrain_tile_size,art.zw);
     float anchor=max(art.y*terrain_tile_size,7.0);
-    vec2 outline=selected.z>1.5 ? (selected.xy+vec2(3.0))*terrain_tile_size
+    vec2 outline=selected.z>1.5 ? selected.xy*terrain_tile_size+vec2(3.0)
                  : max(vec2(0.42*terrain_tile_size),vec2(5.0))+vec2(3.0);
     // Bound the rotated sprite, health/progress bars, and selection together.
     // Keep even a partial intersection, including sprites behind translucent UI.
@@ -294,7 +224,7 @@ void main() {
     if (!combined && sprites.y>=0.0)
         quad(center,size,tint,3.0,sprites.y,vec4(0.0),mix(weapon.x,weapon.y,interpolation_alpha));
     if (selected.z>0.5) {
-        quad(center,outline,vec4(0.0),building ? 0.0:1.0,2.0,
+        quad(center,outline,vec4(0.0),building ? 6.0:1.0,2.0,
              selected.w>0.5 ? vec4(1.0):vec4(1.0,210.0/255.0,90.0/255.0,1.0),0.0);
     }
     if (weapon.w>0.5) {
@@ -309,6 +239,7 @@ void main() {
         }
     }
 }
-""".replace(
-    "PROGRESS_TRACK", "vec4(" + ",".join(str(v / 255) for v in PROGRESS_TRACK) + ",1.0)"
-).replace("PROGRESS_COLOR", "vec4(" + ",".join(str(v / 255) for v in PROGRESS_COLOR) + ",1.0)")
+""".replace("PROGRESS_TRACK", "vec4(" + ",".join(str(v / 255) for v in PROGRESS_TRACK) + ",1.0)")
+    .replace("PROGRESS_COLOR", "vec4(" + ",".join(str(v / 255) for v in PROGRESS_COLOR) + ",1.0)")
+    .replace("MINIMAP_TEXT", "vec4(" + ",".join(str(v / 255) for v in theme.TEXT) + ",1.0)")
+)

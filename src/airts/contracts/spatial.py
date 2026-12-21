@@ -4,18 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import hypot
 
-
-@dataclass(frozen=True, slots=True)
-class Point:
-    """A position in continuous map coordinates."""
-
-    x: float
-    y: float
-
-    def distance_to(self, other: Point) -> float:
-        return hypot(other.x - self.x, other.y - self.y)
+from airts._native import Point as Point
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,12 +359,6 @@ class SpatialStore:
         reference.name = self._validated_name(reference.kind, name, reference_id)
         reference.modified_tick = tick
         return reference
-
-    def delete_region(self, reference_id: str) -> SpatialReference:
-        reference = self.get(reference_id)
-        if reference.kind is not SpatialKind.REGION:
-            raise ValueError("ONLY_REGIONS_CAN_BE_DELETED")
-        return self.delete(reference_id)
 
     def delete(self, reference_id: str) -> SpatialReference:
         reference = self.get(reference_id)

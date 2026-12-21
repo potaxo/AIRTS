@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
+from airts._native import EntityState
 from airts.contracts.spatial import Point, PolygonRegion, PolylineTarget, target_to_dict
 from airts.world.map import Cell, footprint_cells
 from airts.world.units.catalog import EntityKind
@@ -17,6 +19,7 @@ _UNIT_KINDS = frozenset(kind for kind in EntityKind if kind.profile.category is 
 class UnitState(StrEnum):
     IDLE = "idle"
     MOVING = "moving"
+    STANDBY = "standby"
     HOLDING = "holding"
     PATROLLING = "patrolling"
     DEFENDING = "defending"
@@ -61,8 +64,7 @@ class OrderKind(StrEnum):
     REPAIR = "repair"
 
 
-@dataclass(frozen=True, slots=True)
-class UnitOrder:
+class UnitOrder(NamedTuple):
     """One pending direct order, with a position for route geometry and display."""
 
     kind: OrderKind
@@ -90,12 +92,12 @@ class UnitOrder:
 
 
 @dataclass(slots=True)
-class Entity:
+class Entity(EntityState):
     entity_id: str
     kind: EntityKind
     owner_id: str
     position: Point
-    health: int
+    health: int = field()
     state: UnitState = UnitState.IDLE
     move_target: Point | None = None
     path: list[Point] = field(default_factory=list)

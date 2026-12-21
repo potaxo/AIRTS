@@ -140,7 +140,7 @@ def test_grouped_visibility_reuses_static_unions_but_refreshes_observation_and_o
         visibility.update(simulation.entities, 4)
         assert not enemy.visible and enemy.explored
         assert visibility.for_player("player").visible == expected
-    # Crossing back to the small-source implementation must discard derived grouped data.
+    # Shrinking and restoring the source set must refresh derived data.
     reduced = dict(list(simulation.entities.items())[:128])
     visibility.update(reduced, 5)
     visibility.update(simulation.entities, 6)

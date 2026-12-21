@@ -15,6 +15,7 @@ from airts.systems.movement import (
     _movement_feedback,
 )
 from airts.world.entities import Entity, UnitState
+from airts.world.map import OccupancyGrid
 from airts.world.units.catalog import EntityKind
 
 
@@ -28,8 +29,8 @@ def test_native_progress_publishes_fresh_coordinates_and_clears_blockage() -> No
         np.array([[2.75, 2.5]]),
         np.array([0], dtype=np.int64),
         np.array([_CHANGED | _PROGRESSED], dtype=np.int64),
-        Point,
-        lambda *_: pytest.fail("no cell crossing"),
+        OccupancyGrid(5, 5),
+        {"a": scout},
         lambda *_: pytest.fail("ordinary progress needs no policy callback"),
         8,
         12,
@@ -48,24 +49,63 @@ def test_native_movement_order_breaks_axis_ties_and_retains_front_ties(parity: i
     targets = goals.copy()
     targets[:2] = positions[:2] + [0, 1]  # Turn before heading to the remote goal.
     routed = np.array([True, False, True, True, True, False])
-    priority = np.empty(len(positions), dtype=np.int64)
-    fronts = np.empty(len(positions))
+    order = np.empty(len(positions), dtype=np.int64)
     for axis in (0, 1):
         # Add one vertical route on the second pass to break the original tie.
         if axis:
             routed[1] = True
             goals[1] = targets[1]
-        assert _native.movement_order(
-            positions, targets, goals, routed, parity, fronts, priority
-        ) == (axis, 4 + axis)
-        if axis:
-            np.testing.assert_array_equal(fronts, [-4, -4, 4, -1, 2, -9])
-            np.testing.assert_array_equal(priority ^ parity, [1, 1, 1, 1, 0, 1])
-            order = np.lexsort((fronts, priority)).tolist()
-            assert order.index(0) < order.index(1)
-        else:
-            np.testing.assert_array_equal(fronts, [-4, -2, 4, -1, 2, -7])
-            np.testing.assert_array_equal(priority ^ parity, [1, 1, 0, 1, 1, 1])
+        assert _native.movement_order(positions, targets, goals, routed, parity, order) == (
+            axis,
+            4 + axis,
+        )
+        fronts = [-4, -4, 4, -1, 2, -9] if axis else [-4, -2, 4, -1, 2, -7]
+        priority = np.array([1, 1, 1, 1, 0, 1] if axis else [1, 1, 0, 1, 1, 1])
+        np.testing.assert_array_equal(order, np.lexsort((fronts, priority ^ parity)))
+
+
+@pytest.mark.parametrize("count", [0, 255, 256, 20001])
+def test_order_matches_stable_front_sort_at_scale_and_for_signed_zeros(count: int) -> None:
+    rng = np.random.default_rng(345)
+    positions = rng.integers(0, 256, size=(count, 2)).astype(float)
+    positions[::7, 0] = -0.0
+    direction = rng.choice([-1, 1], size=count)
+    direction[: count // 2] = 1
+    goals = positions.copy()
+    goals[:, 0] += direction
+    routed = np.ones(count, dtype=bool)
+    routed[::5] = False
+    targets = goals.copy()
+    targets[::3] = positions[::3]
+    signs = np.where(routed, direction, 1)
+    fronts = -positions[:, 0] * signs
+    fronts[routed & (targets[:, 0] == positions[:, 0])] = 0
+    order = np.empty(count, dtype=np.int64)
+    for parity in (0, 1):
+        assert _native.movement_order(positions, targets, goals, routed, parity, order) == (
+            0,
+            routed.sum(),
+        )
+        np.testing.assert_array_equal(order, np.lexsort((fronts, (signs > 0) ^ parity)))
+
+
+def test_trim_only_removes_visible_prefix_and_protects_the_last_waypoint() -> None:
+    units = [
+        Entity(
+            str(i),
+            EntityKind.SCOUT,
+            "player",
+            Point(1, 1),
+            1,
+            path=[Point(x, 1) for x in range(2, 5)],
+        )
+        for i in range(3)
+    ]
+    _native.trim_waypoints(units, np.array([0, 0, 2], dtype=np.int64))
+    assert len(units[0].path) == len(units[1].path) == 3
+    assert units[2].path == [Point(4, 1)]
+    with pytest.raises(ValueError):
+        _native.trim_waypoints(units, np.array([3, 0, 0], dtype=np.int64))
 
 
 def test_native_lookahead_reads_live_prefix_and_preserves_patrol_entry() -> None:
@@ -112,16 +152,21 @@ def test_native_lookahead_reads_live_prefix_and_preserves_patrol_entry() -> None
         pack()
 
 
+def test_mobile_rows_propagate_missing_slots_without_reusing_previous_values() -> None:
+    scout = Entity("a", EntityKind.SCOUT, "player", Point(1, 2), 1)
+    other = Entity("b", EntityKind.SCOUT, "player", Point(3, 4), 1)
+    workspace = MovementWorkspace({"a": scout, "b": other})
+    del other.formation_goal
+    with pytest.raises(AttributeError, match="formation_goal"):
+        workspace.mobile_rows([scout, other], 0.1)
+
+
 def test_profile_rows_follow_growth_reordering_kind_changes_and_shrinkage() -> None:
     scout = Entity("scout", EntityKind.SCOUT, "player", Point(2.5, 2.5), 1)
     heavy = Entity("heavy", EntityKind.HEAVY_TANK, "player", Point(5.5, 5.5), 1)
+    building = Entity("factory", EntityKind.FACTORY, "player", Point(8, 8), 1)
+    heavy.formation_goal = Point(7, 7)
     workspace = MovementWorkspace({"scout": scout})
-    rows = [scout]
-    workspace.refresh_profiles(rows, 0.1)
-    records = workspace.records
-    workspace.refresh_profiles(rows, 0.1)
-    workspace.ensure(2)
-    assert workspace.records is records
     variants = [
         [heavy, scout],
         [scout, heavy],
@@ -129,19 +174,22 @@ def test_profile_rows_follow_growth_reordering_kind_changes_and_shrinkage() -> N
         [scout],
     ]
     for rows in variants:
-        workspace.ensure(len(rows))
-        workspace.refresh_profiles(rows, 0.1)
+        bodies, returning = workspace.mobile_rows([building, *rows], 0.1)
+        assert bodies == rows
+        assert returning == [e for e in rows if e.formation_goal is not None]
+        assert all(workspace.bodies[e._motion_index] is e for e in rows)
         for name, values in (
             ("radii", [e.kind.profile.collision_radius for e in rows]),
-            ("base_speeds", [e.kind.movement_speed * 0.1 for e in rows]),
+            ("speeds", [e.kind.movement_speed * 0.1 for e in rows]),
             ("masses", [e.kind.profile.mass for e in rows]),
         ):
             np.testing.assert_array_equal(workspace.floats[name][: len(rows)], values)
     scout.kind = EntityKind.BUILDER
-    workspace.refresh_profiles([scout], 0.1)
-    assert workspace.floats["base_speeds"][0] == EntityKind.BUILDER.movement_speed * 0.1
-    workspace.refresh_profiles([], 0.1)
-    assert workspace.profile_keys == ()
+    workspace.mobile_rows([scout], 0.1)
+    assert workspace.floats["speeds"][0] == EntityKind.BUILDER.movement_speed * 0.1
+    for ordered in ([building], []):
+        assert workspace.mobile_rows(ordered, 0.1) == ([], [])
+        assert not workspace.bodies
 
 
 def test_feedback_compacts_body_indices_and_distinguishes_pressure_from_pressure_changes() -> None:

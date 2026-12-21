@@ -14,6 +14,7 @@ from airts.world.units.schema import EntityCategory
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
+    from airts.world.map import Cell
 
 
 def predicted_impact_point(
@@ -89,6 +90,24 @@ def firing_approach_points(
         if len(cache) > 128:
             cache.popitem(last=False)
     return points or simulation._interaction_points(target)
+
+
+def arrival_points(
+    simulation: Simulation, center: Point, radius: float, blocked: frozenset[Cell]
+) -> tuple[Point, ...]:
+    """A removed target has no footprint. Any reachable cell in range suffices."""
+    cells = _firing_ring(
+        simulation._routes.obstacle_mask(blocked),
+        center.x,
+        center.y,
+        0.0,
+        float(radius),
+        0,
+        0,
+        0,
+        0,
+    )
+    return tuple(Point(x, y) for x, y in cells.tolist())
 
 
 @compile_numeric

@@ -7,7 +7,7 @@ import numpy as np
 from airts.navigation.collision._compile import compile_collision
 from airts.navigation.collision.geometry import _pair_normal, _root, _solve_step, _static_planes
 from airts.navigation.collision.neighbor_cache import ContactNeighborRows
-from airts.navigation.collision.neighbors import _neighbor_bounds, _neighbors
+from airts.navigation.collision.neighbors import _neighbors
 from airts.world._numeric import BoolArray, FloatArray, IntArray
 
 
@@ -174,6 +174,7 @@ def _release_contacts(
     relaying: BoolArray,
     contact_cohorts: IntArray | None,
     cache: ContactNeighborRows,
+    screened: IntArray,
 ) -> tuple[FloatArray, int]:
     """Construct a feasible *joint* seed for compressed contact components.
 
@@ -223,38 +224,26 @@ def _release_contacts(
             continue  # This component already owns every possible fringe body.
         x, y = positions[key, 0], positions[key, 1]
         radius = radii[key] + maximum_radius + (speeds[key] + maximum_step) * 0.25
-        # Fringe discovery uses a narrower radius than the original contact row.
-        # Reuse its sorted IDs and distances, retaining the exact bucket boundary.
-        cached = len(cache.counts) != 0 and cache.counts[key] >= 0 and radius <= cache.ranges[key]
-        left, right, top, bottom = _neighbor_bounds(x, y, radius, columns, rows, bucket_size)
+        # The parallel screen already narrowed cached rows to the exact
+        # fringe. Overflow still requests a complete, sorted bucket scan.
+        mask = screened[key, 5] if len(cache.counts) else -1
+        cached = mask >= 0
         neighbors = (
             cache.counts[key]
             if cached
             else _neighbors(
-                x,
-                y,
-                radius,
-                positions,
-                heads,
-                links,
-                columns,
-                rows,
-                bucket_size,
-                scratch,
+                x, y, radius, positions, heads, links, columns, rows, bucket_size, scratch
             )
         )
         for index in range(neighbors):
             if cached:
+                if not (mask & (1 << index)):
+                    continue
                 other = cache.ids[key, index]
-                if cache.geometry[key, index, 0] > radius * radius:
-                    continue
-                bx, by = cache.spatial.body_cells[other]
-                if not (left <= bx <= right and top <= by <= bottom):
-                    continue
             else:
                 other = scratch[index]
-            if other == key:
-                continue
+                if other == key:
+                    continue
             work[0] += 1
             root, other_root = _root(parents, key), _root(parents, other)
             if root == other_root:

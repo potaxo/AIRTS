@@ -172,8 +172,6 @@ def destinations(
 
 def waiting_members(simulation: Simulation) -> set[str]:
     """A completed strict leg waits for its cohort before dispatching the FIFO tail."""
-    if not any(e.formation_leg is not None for e in simulation.entities.values()):
-        return set()
     active = {
         (e.formation_group, e.formation_leg)
         for e in simulation.entities.values()

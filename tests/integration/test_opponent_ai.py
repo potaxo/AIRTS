@@ -115,6 +115,21 @@ def test_reserve_intercepts_a_small_raid_without_recalling_the_main_force() -> N
     assert memory.squads[0].phase is not SquadPhase.DEFENDING
 
 
+def test_reserve_claims_first_and_squads_skip_stale_or_duplicate_ids() -> None:
+    simulation = opponent_scenario(opening_army(32))
+    memory = simulation.opponents["ai"]
+    ids = [f"army_{index:04d}" for index in range(32)]
+    memory.reserve.entity_ids = ids[:2]
+    memory.squads = [Squad([ids[0], "gone", ids[2], ids[2]]), Squad(ids[2:])]
+    home = simulation.entities["ai_factory"].position
+    decision = opponent_ai._Decision(
+        simulation, "ai", memory, opponent_ai._DecisionWorld(simulation), home, home
+    )
+    opponent_ai._assign_squads(decision)
+    assert memory.reserve.entity_ids == ids[:2]
+    assert [key for squad in memory.squads for key in squad.entity_ids] == ids[2:]
+
+
 def test_projectile_casualties_flush_ai_squad_members_and_targets() -> None:
     simulation = opponent_scenario(opening_army(6))
     units = [f"army_{index:04d}" for index in range(6)]
@@ -132,6 +147,77 @@ def test_projectile_casualties_flush_ai_squad_members_and_targets() -> None:
     assert memory.reserve.entity_ids == units[1:2]
     assert memory.squads[0].entity_ids == [units[2], units[4], units[5]]
     assert memory.squads[0].target_id is None
+
+
+@pytest.mark.parametrize("player", [False, True])
+def test_large_tactical_turn_defers_cold_pursuit_but_not_new_player_attacks(
+    player: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = opponent_scenario(
+        ((EntityKind.LIGHT_TANK, 52.5, 35.5),), ((EntityKind.LIGHT_TANK, 24.5, 35.5),)
+    ).game_map.to_dict()
+    data["terrain"] = {"default": "grass", "rectangles": [[40, 0, 1, 51, "water"]]}
+    world = Simulation(load_map_data(data))
+    monkeypatch.setattr(opponent_ai, "_LARGE_MATCH_ENTITY_COUNT", len(world.entities))
+    monkeypatch.setattr(opponent_ai, "drive_opponents", lambda simulation: None)
+    world.advance(9)
+    unit, target, owner = (
+        ("enemy_0000", "army_0000", "player") if player else ("army_0000", "enemy_0000", "ai")
+    )
+    assert world.execute(AttackCommand((unit,), target, owner)).accepted
+    previous = opponent_ai.pursuit_turn(world)
+    world.advance()
+    assert opponent_ai.pursuit_turn(world) is None
+    assert bool(world.entities[unit].path) is player
+    assert world.entities[unit].pursue_target
+    world.advance()
+    assert previous is not None and opponent_ai.pursuit_turn(world) == previous + 1
+    assert world.entities[unit].path
+
+
+def test_local_support_excludes_late_disconnected_and_retreating_squads() -> None:
+    army = tuple((EntityKind.LIGHT_TANK, x, 37.5) for x in (33.5, 39.5, 43.5, 13.5, 35.5))
+    data = opponent_scenario(army, ((EntityKind.SCOUT, 30.5, 37.5),)).game_map.to_dict()
+    data["terrain"] = {"default": "grass", "rectangles": [[41, 0, 1, 80, "water"]]}
+    world = Simulation(load_map_data(data))
+    memory = world.opponents["ai"]
+    home = world.entities["ai_factory"].position
+    decision = opponent_ai._Decision(
+        world, "ai", memory, opponent_ai._DecisionWorld(world), home, home
+    )
+    groups = [Squad([f"army_{i:04d}"]) for i in range(len(army))]
+    groups[-1].phase = SquadPhase.RETREATING
+    support = opponent_ai._local_support(decision, groups, world.entities["enemy_0000"])
+    assert support == groups[:2]
+
+
+def test_scouts_prefer_the_economic_flank_without_breaking_existing_armies() -> None:
+    army = tuple(
+        (kind, x + i % 5, 30.5 + i // 5)
+        for kind, x in (
+            (EntityKind.HEAVY_TANK, 15.5),
+            (EntityKind.LIGHT_TANK, 55.5),
+            (EntityKind.SCOUT, 26.5),
+            (EntityKind.LIGHT_TANK, 35.5),
+            (EntityKind.LIGHT_TANK, 45.5),
+        )
+        for i in range(60)
+    )
+    world = opponent_scenario(army)
+    memory = world.opponents["ai"]
+    memory.squads = [
+        Squad([f"army_{i:04d}" for i in range(start, start + 30)]) for start in range(0, 300, 30)
+    ]
+    home = world.entities["ai_factory"].position
+    decision = opponent_ai._Decision(
+        world, "ai", memory, opponent_ai._DecisionWorld(world), home, home
+    )
+    opponent_ai._organize_field_armies(decision)
+    flank = memory.field_armies[opponent_ai.FLANK_ARMY]
+    assert all(group in flank.squads for group in memory.squads[4:6])
+    membership = [list(army.squads) for army in memory.field_armies]
+    opponent_ai._organize_field_armies(decision)
+    assert membership == [army.squads for army in memory.field_armies]
 
 
 def test_army_center_and_strength_follow_deployment_and_recruitment() -> None:

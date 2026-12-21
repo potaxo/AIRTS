@@ -1,8 +1,22 @@
 """Font lifetime, text layout, and shared interface primitives."""
 
+from functools import lru_cache
+
 import pygame
 
+from airts.presentation.palette import ENTITY_COLORS
 from airts.presentation.ui import theme
+from airts.presentation.visuals.assets import source_sprite
+from airts.presentation.visuals.catalog import APPEARANCES, COMPOSITE_PATHS
+from airts.world.units.catalog import EntityKind
+
+
+@lru_cache(maxsize=128)
+def portrait(kind: EntityKind, size: int) -> pygame.Surface:
+    art = source_sprite(COMPOSITE_PATHS.get(kind, APPEARANCES[kind].body))
+    image = pygame.transform.scale(art, (size, size))
+    image.fill(ENTITY_COLORS[kind], special_flags=pygame.BLEND_RGB_MULT)
+    return image
 
 
 class UiPainter:
@@ -18,19 +32,30 @@ class UiPainter:
         *,
         active: bool = False,
         enabled: bool = True,
+        kind: EntityKind | None = None,
     ) -> None:
-        theme.frame(screen, rectangle, theme.BUTTON_ACTIVE if active else theme.BUTTON)
+        theme.frame(
+            screen,
+            rectangle,
+            theme.BUTTON_ACTIVE if active else theme.BUTTON if enabled else theme.TRACK,
+        )
         if active:
             theme.active_border(screen, rectangle)
         if self.small_font is None:
             raise RuntimeError("font not initialized")
-        label = self.fit_small_text(label, rectangle.width - 12)
+        content = rectangle.inflate(-10, 0)
+        if kind is not None:
+            side = rectangle.height - 4
+            screen.blit(portrait(kind, side), (content.left, rectangle.y + 2))
+            content.x += side + 6
+            content.width -= side + 6
+        label = self.fit_small_text(label, content.width)
         width, height = self.small_font.size(label)
         self.small_text(
             screen,
             label,
-            (rectangle.centerx - width // 2, rectangle.centery - height // 2),
-            theme.TEXT if enabled else theme.MUTED,
+            (content.x if kind else content.centerx - width // 2, rectangle.centery - height // 2),
+            theme.ACCENT if active else theme.TEXT if enabled else theme.MUTED,
         )
 
     def text(
@@ -65,14 +90,13 @@ class UiPainter:
             fitted = fitted[:-1]
         return fitted.rstrip() + suffix
 
-    @staticmethod
-    def wrap(text: str, width: int) -> list[str]:
-        words = text.split()
+    def wrap(self, text: str, width: int) -> list[str]:
+        assert self.small_font is not None
         lines: list[str] = []
         current = ""
-        for word in words:
+        for word in text.split():
             candidate = f"{current} {word}".strip()
-            if current and len(candidate) > width:
+            if current and self.small_font.size(candidate)[0] > width:
                 lines.append(current)
                 current = word
             else:

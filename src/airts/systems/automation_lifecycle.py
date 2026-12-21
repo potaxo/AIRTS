@@ -52,7 +52,7 @@ def transition(
 ) -> None:
     automation.transition(status, simulation.tick, reason)
     if status.terminal:
-        simulation._rebuild_live_automations(simulation._live_automation_candidates)
+        simulation._update_live_automation(automation)
     simulation.events.record(
         simulation.tick,
         EventType.AUTOMATION_STATE_CHANGED,

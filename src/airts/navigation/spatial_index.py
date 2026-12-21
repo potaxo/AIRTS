@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from math import floor
 
@@ -31,20 +32,21 @@ class _QueryIndex:
     origin: tuple[int, int] = (0, 0)
 
 
-class SpatialIndex:
-    """Index points into fixed-size buckets while preserving stable query order."""
+class SpatialSnapshot:
+    """Read-only queries on position-stable coordinates in ascending ID order."""
 
-    def __init__(self, positions: dict[str, Point], bucket_size: float = 2.5) -> None:
+    def __init__(
+        self, keys: tuple[str, ...], coordinates: FloatArray, bucket_size: float = 2.5
+    ) -> None:
         if bucket_size <= 0:
             raise ValueError("bucket_size must be positive")
+        if coordinates.shape != (len(keys), 2):
+            raise ValueError("expected one coordinate pair per ID")
         self.bucket_size = float(bucket_size)
-        self._positions = dict(positions)
-        self._keys = tuple(sorted(positions))
-        self._coordinates: FloatArray | None = point_coordinates(
-            list(map(positions.__getitem__, self._keys))
-        )
+        self._keys = keys
+        self._coordinates = coordinates
         self._nearest_data: _QueryIndex | None = None
-        if positions:
+        if keys:
             x, y = self._coordinates.T
             self._bounds = (
                 float(x.min()),
@@ -54,36 +56,12 @@ class SpatialIndex:
             )
         else:
             self._bounds = (0.0, 0.0, 0.0, 0.0)
-        self._buckets: dict[tuple[int, int], set[str]] | None = None
-
-    def move(self, entity_id: str, position: Point) -> None:
-        self._nearest_data = None
-        self._coordinates = None
-        previous = self._positions[entity_id]
-        previous_bucket = self._bucket(previous)
-        next_bucket = self._bucket(position)
-        self._positions[entity_id] = position
-        left, top, right, bottom = self._bounds
-        self._bounds = (
-            float(min(left, position.x)),
-            float(min(top, position.y)),
-            float(max(right, position.x)),
-            float(max(bottom, position.y)),
-        )
-        if self._buckets is None:
-            return
-        if previous_bucket == next_bucket:
-            return
-        self._buckets[previous_bucket].remove(entity_id)
-        if not self._buckets[previous_bucket]:
-            del self._buckets[previous_bucket]
-        self._buckets[next_bucket].add(entity_id)
 
     def nearby(self, point: Point, radius: float) -> tuple[str, ...]:
         if radius < 0:
             raise ValueError("radius cannot be negative")
         left, top, right, bottom = self._bounds
-        if not self._positions or (
+        if not self._keys or (
             point.x + radius < left
             or point.x - radius > right
             or point.y + radius < top
@@ -125,7 +103,7 @@ class SpatialIndex:
             raise ValueError("radius cannot be negative")
         left, top, right, bottom = self._bounds
         if (
-            not self._positions
+            not self._keys
             or point.x + radius < left
             or point.x - radius > right
             or point.y + radius < top
@@ -162,7 +140,7 @@ class SpatialIndex:
         """Query a fixed snapshot in one numeric call, preserving query and ID order."""
         if any(radius < 0 for _, radius in queries):
             raise ValueError("radius cannot be negative")
-        if not self._positions or not queries:
+        if not self._keys or not queries:
             return (None,) * len(queries)
         query_array = np.asarray([(p.x, p.y, r) for p, r in queries], dtype=np.float64)
         return self.nearest_many_array(query_array)
@@ -173,7 +151,7 @@ class SpatialIndex:
             raise ValueError("nearest queries must have x, y and radius columns")
         if np.any(query_array[:, 2] < 0):
             raise ValueError("radius cannot be negative")
-        if not self._positions or not len(query_array):
+        if not self._keys or not len(query_array):
             return (None,) * len(query_array)
         data = self._nearest_index_data()
         if data.dense is not None:
@@ -198,11 +176,16 @@ class SpatialIndex:
 
     def any_many(self, queries: tuple[tuple[Point, float], ...]) -> BoolArray:
         """Return exact radius membership without finding or materializing a nearest ID."""
-        if any(radius < 0 for _, radius in queries):
+        batch = np.asarray([(p.x, p.y, r) for p, r in queries], dtype=np.float64).reshape(-1, 3)
+        return self.any_many_array(batch)
+
+    def any_many_array(self, batch: FloatArray) -> BoolArray:
+        if batch.ndim != 2 or batch.shape[1] != 3:
+            raise ValueError("queries must have x, y and radius columns")
+        if np.any(batch[:, 2] < 0):
             raise ValueError("radius cannot be negative")
-        if not self._positions or not queries:
-            return np.zeros(len(queries), dtype=np.bool_)
-        batch = np.asarray([(p.x, p.y, r) for p, r in queries], dtype=np.float64)
+        if not self._keys or not len(batch):
+            return np.zeros(len(batch), dtype=np.bool_)
         data = self._nearest_index_data()
         if data.dense is None:
             # Sparse snapshots retain the bounded nearest scan for large radii.
@@ -222,7 +205,7 @@ class SpatialIndex:
         """Whether any query disk contains a point; stop at the first exact match."""
         if any(radius < 0 for _, radius in queries):
             raise ValueError("radius cannot be negative")
-        if not self._positions or not queries:
+        if not self._keys or not queries:
             return False
         data = self._nearest_index_data()
         if data.dense is None:
@@ -236,9 +219,6 @@ class SpatialIndex:
         if self._nearest_data is None:
             keys = self._keys
             positions = self._coordinates
-            if positions is None:
-                positions = point_coordinates(list(map(self._positions.__getitem__, keys)))
-                self._coordinates = positions
             left, top, right, bottom = self._bounds
             ox, oy = floor(left / self.bucket_size), floor(top / self.bucket_size)
             width = floor(right / self.bucket_size) - ox + 1
@@ -262,6 +242,41 @@ class SpatialIndex:
                 )
             self._nearest_data = data
         return self._nearest_data
+
+
+class SpatialIndex(SpatialSnapshot):
+    """Maintain a mutable index and build pair buckets only on demand."""
+
+    def __init__(self, positions: dict[str, Point], bucket_size: float = 2.5) -> None:
+        keys = tuple(sorted(positions))
+        super().__init__(
+            keys, point_coordinates(list(map(positions.__getitem__, keys))), bucket_size
+        )
+        self._positions = dict(positions)
+        self._buckets: dict[tuple[int, int], set[str]] | None = None
+
+    def move(self, entity_id: str, position: Point) -> None:
+        self._nearest_data = None
+        previous = self._positions[entity_id]
+        previous_bucket = self._bucket(previous)
+        next_bucket = self._bucket(position)
+        self._positions[entity_id] = position
+        self._coordinates[bisect_left(self._keys, entity_id)] = position.x, position.y
+        left, top, right, bottom = self._bounds
+        self._bounds = (
+            float(min(left, position.x)),
+            float(min(top, position.y)),
+            float(max(right, position.x)),
+            float(max(bottom, position.y)),
+        )
+        if self._buckets is None:
+            return
+        if previous_bucket == next_bucket:
+            return
+        self._buckets[previous_bucket].remove(entity_id)
+        if not self._buckets[previous_bucket]:
+            del self._buckets[previous_bucket]
+        self._buckets[next_bucket].add(entity_id)
 
     def candidate_pairs(self, radius: float) -> tuple[tuple[str, str], ...]:
         return self.candidate_pairs_for(tuple(self._positions), radius)
@@ -397,18 +412,19 @@ class GroupedSpatialIndex:
             self.links,
         )
 
-    def nearest_many_array(
+    def nearest_matches(
         self, queries: FloatArray, groups: tuple[str, ...]
-    ) -> tuple[str | None, ...]:
+    ) -> Iterator[tuple[int, str]]:
+        """Yield only successful query rows, preserving input order and ID ties."""
         if queries.ndim != 2 or queries.shape[1] != 3 or np.any(queries[:, 2] < 0):
             raise ValueError("nearest queries require x, y and nonnegative radius")
         if not len(queries) or not self.keys or not groups:
-            return (None,) * len(queries)
+            return
         if self.heads is None:
             candidates = [self.sparse[group].nearest_many_array(queries) for group in groups]
             coordinates = {key: self.positions[index] for index, key in enumerate(self.keys)}
-            return tuple(
-                min(
+            for index in range(len(queries)):
+                match = min(
                     (key for batch in candidates if (key := batch[index]) is not None),
                     key=lambda key: (
                         float(np.sum((coordinates[key] - queries[index, :2]) ** 2)),
@@ -416,14 +432,17 @@ class GroupedSpatialIndex:
                     ),
                     default=None,
                 )
-                for index in range(len(queries))
-            )
+                if match is not None:
+                    yield index, match
+            return
         allowed = np.asarray([self.groups.index(group) for group in groups], dtype=np.int64)
         kernel = _nearest_grouped_parallel if len(queries) >= 1_024 else _nearest_grouped_serial
         results = kernel(
             queries, self.positions, self.heads, self.links, allowed, *self.origin, self.bucket_size
         )
-        return tuple(self.keys[index] if index >= 0 else None for index in results.tolist())
+        hits = np.flatnonzero(results >= 0)
+        for row, index in zip(hits.tolist(), results[hits].tolist(), strict=True):
+            yield row, self.keys[index]
 
 
 @compile_numeric

@@ -377,9 +377,10 @@ def drive_production(simulation: Simulation, automation: Automation) -> None:
                 simulation, automation, AutomationStatus.PAUSED, "FACTORY_UNAVAILABLE"
             )
         return
-    unit_kind = parameters.current_unit_kind
-    cost = unit_kind.profile.production_cost
+    # Most paid jobs only advance their timer. Read the current batch's
+    # profile at payment and spawn, when the unit kind actually matters.
     if not parameters.cost_paid:
+        cost = parameters.current_unit_kind.profile.production_cost
         balance = simulation.resources.get(automation.owner_id, 0)
         if balance < cost:
             if automation.status is AutomationStatus.ACTIVE:
@@ -407,6 +408,7 @@ def drive_production(simulation: Simulation, automation: Automation) -> None:
             parameters.progress_ticks += 1
         if parameters.progress_ticks < parameters.build_ticks:
             return
+    unit_kind = parameters.current_unit_kind
     spawn = find_spawn_point(simulation, simulation.entities[parameters.factory_id], unit_kind)
     if spawn is None:
         if automation.status is AutomationStatus.ACTIVE:

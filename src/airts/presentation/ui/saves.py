@@ -84,7 +84,7 @@ def draw(view: SavesView, screen: pygame.Surface) -> None:
     screen.blit(shade, (0, 0))
     theme.panel(screen, panel)
     state.buttons.clear()
-    view.ui.text(screen, "Save manager", (panel.x + 20, panel.y + 18), theme.TEXT)
+    view.ui.text(screen, "Save manager", (panel.x + 20, panel.y + 9), theme.TEXT)
     view.ui.small_text(
         screen,
         "Select a save to load, overwrite or delete. New saves use the current time.",
@@ -96,12 +96,8 @@ def draw(view: SavesView, screen: pygame.Surface) -> None:
         view.ui.button(screen, rectangle, label, enabled=enabled)
         if enabled:
             state.buttons.append((rectangle, action))
-        else:
-            dim = pygame.Surface(rectangle.size, pygame.SRCALPHA)
-            dim.fill((20, 26, 34, 160))
-            screen.blit(dim, rectangle)
 
-    button(pygame.Rect(panel.right - 94, panel.y + 12, 76, 28), "close", "Close")
+    button(pygame.Rect(panel.right - 110, panel.y + 6, 70, 26), "close", "Close")
     row_top = panel.y + 84
     state.visible_rows = max(1, (height - 240) // 48)
     state.scroll_by(0)
@@ -178,5 +174,5 @@ def draw(view: SavesView, screen: pygame.Surface) -> None:
         screen,
         view.ui.fit_small_text(status, width - 40),
         (panel.x + 20, bottom + 82),
-        (240, 202, 133),
+        (255, 135, 115) if state.error or state.confirmation == "delete" else theme.ACCENT,
     )

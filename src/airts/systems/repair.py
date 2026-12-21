@@ -5,7 +5,7 @@ from __future__ import annotations
 from math import ceil, floor
 from typing import TYPE_CHECKING
 
-from airts.contracts.automations import AutomationStatus, RepairParameters
+from airts.contracts.automations import AutomationKind, AutomationStatus, RepairParameters
 from airts.contracts.commands import (
     CommandResult,
     RepairBuildingCommand,
@@ -173,24 +173,22 @@ def drive_builders(simulation: Simulation) -> None:
             )
 
 
-def drive_hubs(simulation: Simulation) -> None:
-    hub_kind = EntityKind.REPAIR_HUB
-    hubs = [e for e in simulation.entities.values() if e.kind is hub_kind and e.is_complete]
+MAX_HEALTH = {kind: kind.profile.max_health for kind in EntityKind}
+
+
+def drive_hubs(
+    simulation: Simulation, hubs: list[Entity], damaged: list[Entity], reclaiming: set[str]
+) -> None:
     if not hubs:
         return
-    reclaiming: set[str] = set()
-    wounded: dict[str, Point] = {}
-    max_health = {kind: kind.profile.max_health for kind in EntityKind}
-    for entity in simulation.entities.values():
-        if entity.reclaim_target_id is not None:
-            reclaiming.add(entity.reclaim_target_id)
-        if entity.construction_progress is not None or entity.health < max_health[entity.kind]:
-            wounded[entity.entity_id] = entity.selection_position
-    for key in reclaiming:
-        wounded.pop(key, None)
+    wounded = {
+        entity.entity_id: entity.selection_position
+        for entity in damaged
+        if entity.entity_id not in reclaiming
+    }
     index = SpatialIndex(wounded)
     rates = {}
-    for automation in simulation.live_automations:
+    for automation in simulation._live_jobs(AutomationKind.REPAIR_AND_RETURN):
         parameters = automation.parameters
         if (
             isinstance(parameters, RepairParameters)

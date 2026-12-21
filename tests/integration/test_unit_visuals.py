@@ -21,7 +21,7 @@ from airts.presentation.palette import REPAIR_COLOR
 from airts.presentation.rendering import SoftwareRenderer
 from airts.presentation.visuals.assets import SOFTWARE_DIRECTIONS
 from airts.presentation.visuals.facing import heading
-from airts.presentation.visuals.gpu import ENTITY_FLOATS
+from airts.presentation.visuals.gpu import ENTITY_FLOATS, STYLE_ROWS
 from airts.simulation import Simulation
 from airts.world.entities import Entity
 from airts.world.units.catalog import EntityKind
@@ -89,10 +89,10 @@ def test_vehicle_body_and_fixed_turret_weapons_aim_independently() -> None:
     values.frombytes(frame.entity_buffer)
     records = [values[i : i + ENTITY_FLOATS] for i in range(0, len(values), ENTITY_FLOATS)]
     assert len(records) == 4
-    assert records[0][15] == pytest.approx(pose.body)
-    assert records[0][17] == pytest.approx(pose.weapon)
-    assert records[1][15] == 0 and records[1][17] > 0
-    assert all(record[13] >= 0 for record in records[:2])  # GPU expands both aimed weapons.
+    assert records[0][5] == pytest.approx(pose.body)
+    assert records[0][7] == pytest.approx(pose.weapon)
+    assert records[1][5] == 0 and records[1][7] > 0
+    assert all(STYLE_ROWS[int(row[11]) >> 3][9] >= 0 for row in records[:2])
 
 
 def working_builder_app(position: Point | None = None) -> AirtsApp:
@@ -299,11 +299,11 @@ def test_small_combat_births_append_immediately_without_repacking_survivors() ->
     assert staged.unit_count == old.unit_count + 1
     assert staged.building_count == old.building_count
     assert staged.entity_buffer.startswith(old.entity_buffer)
-    assert len(staged.entity_buffer) == len(old.entity_buffer) + 32 * 4
+    assert len(staged.entity_buffer) == len(old.entity_buffer) + ENTITY_FLOATS * 4
     assert builder.staged_frame(app, app.window_size) is None
     current = builder.build(app, app.window_size)
     assert current.tick == app.simulation.tick and current.unit_count == staged.unit_count
-    assert current.entity_buffer[-32 * 4 :] == staged.entity_buffer[-32 * 4 :]
+    assert current.entity_buffer[-ENTITY_FLOATS * 4 :] == staged.entity_buffer[-ENTITY_FLOATS * 4 :]
 
 
 @pytest.mark.performance

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from itertools import chain
 from math import ceil, floor, inf
+from typing import NamedTuple
 
 import numpy as np
 
+import airts._native as _native
 from airts.contracts.spatial import HalfPlane, Point, Quadrant
 from airts.world._numeric import (
+    NUMERIC_QUERY_CHUNKS,
     BoolArray,
     FloatArray,
     IntArray,
@@ -80,6 +83,24 @@ class RouteAllowance:
         return True
 
 
+class _RepairScratch(NamedTuple):
+    costs: FloatArray
+    ranks: FloatArray
+    positions: IntArray
+    heap: IntArray
+    following: IntArray
+
+    @classmethod
+    def allocate(cls, size: int) -> _RepairScratch:
+        return cls(
+            np.full(size, inf),
+            np.empty(size),
+            np.full(size, -1, dtype=np.int64),
+            np.empty(size, dtype=np.int64),
+            np.empty(size, dtype=np.int64),
+        )
+
+
 class RoutingService:
     """Build once per destination set; extract paths in O(path length) per unit.
 
@@ -116,24 +137,11 @@ class RoutingService:
         self._heuristic_step = float(self._cost_grid.min()) * (1023 / 1024)
         self._obstacle_masks: OrderedDict[frozenset[Cell], BoolArray] = OrderedDict()
         self._connected_regions: OrderedDict[frozenset[Cell], IntArray] = OrderedDict()
-        _clear_segment(self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5)
-        # Numba distinguishes an omitted default from an explicit cost threshold.
-        # Warm both signatures before the first command, including weighted branches.
-        _clear_segment(self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5, inf)
-        # Compile before input processing; a first move must not trigger JIT work.
-        _expand_field(
-            np.ones((1, 1), dtype=np.float64),
-            np.zeros((1, 1), dtype=np.bool_),
-            np.zeros(1),
-            np.full(1, -1, dtype=np.int64),
-            np.zeros(1, dtype=np.int64),
-            np.zeros(1, dtype=np.int64),
-            1,
-            0,
-            0.0,
+        # Prime the actual full-body clearance call before handling commands.
+        _clear_segment(
+            self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5, 1.0, 0.0
         )
-        _directed_path(np.ones((1, 1)), np.zeros((1, 1), dtype=np.bool_), 0, 0, 1.0)
-        _reachable_cells(np.zeros((1, 1), dtype=np.bool_), 0, 0)
+        self._repair_scratch: list[_RepairScratch] = []
         _gathering_candidates(self._terrain_mask, self._terrain_mask, 0.0, 0.0, 1.0, 1.0, 0.0, 0.3)
         _label_regions(np.zeros((1, 1), dtype=np.bool_))
         _connected_points(np.zeros((1, 1), dtype=np.int64), np.empty((0, 2)), np.empty((0, 2)))
@@ -142,7 +150,7 @@ class RoutingService:
             self._cost_grid, self.obstacle_mask(frozenset()), 0.5, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0
         )
         _visible_waypoints(
-            np.zeros((1, 5)),
+            np.zeros((1, 7)),
             self._cost_grid,
             self.obstacle_mask(frozenset()),
             np.zeros((0, 2)),
@@ -154,8 +162,8 @@ class RoutingService:
         self._fields: OrderedDict[tuple[tuple[int, ...], frozenset[Cell]], _SearchField] = (
             OrderedDict()
         )
-        self._centers: dict[Cell, Point] = {}
-        self._cells: dict[int, Cell] = {}
+        self._cells: list[Cell | None] = [None] * self._cost_grid.size
+        self._centers: list[Point | None] = [None] * self._cost_grid.size
         self._arrival_goal_cache: OrderedDict[
             tuple[Point, float, float, frozenset[Cell], Quadrant | HalfPlane | None],
             tuple[Point, ...],
@@ -178,9 +186,10 @@ class RoutingService:
         width = self.game_map.width
         # Newly opened cells could have been entered from an already-expanded
         # neighbor. A conservative one-cell halo also covers goals and the frontier.
+        changed = previous ^ current
         affected = {
             ny * width + nx
-            for x, y in previous ^ current
+            for x, y in changed
             for nx, ny in ((x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
             if self.game_map.contains_cell((nx, ny))
         }
@@ -190,8 +199,16 @@ class RoutingService:
             if (blocked is previous or blocked == previous)
             and all(field.positions[index] == -1 for index in affected)
         ]
+        previous_mask = self._obstacle_masks.get(previous)
         self.clear()
         self._fields.update(retained)
+        if previous_mask is not None:
+            # A prior reader may still hold its snapshot. Only patch the copy.
+            mask = previous_mask.copy()
+            for x, y in changed:
+                if self.game_map.contains_cell((x, y)):
+                    mask[y, x] = self._terrain_mask[y, x] or (x, y) in current
+            self._obstacle_masks[current] = mask
 
     def arrival_goals(
         self,
@@ -248,6 +265,12 @@ class RoutingService:
             raise ValueError("movement position outside map")
         cells = positions.astype(np.int64)
         return self._cost_grid[cells[:, 1], cells[:, 0]]
+
+    def connection_label(self, point: Point, blocked: frozenset[Cell]) -> int:
+        """Compare labels only within one obstacle snapshot. Negative means impassable."""
+        if not self.game_map.contains(point):
+            return -1
+        return int(self._connection_regions(blocked)[int(point.y), int(point.x)])
 
     def can_reach_any(
         self, start: Point, goals: tuple[Point, ...], blocked: frozenset[Cell]
@@ -327,39 +350,8 @@ class RoutingService:
         )
         if not len(indices):
             return None
-        cells = self._path_cells(indices.tolist())
+        cells, _ = _native.path_nodes(indices, self.game_map.width, self._cells, self._centers, 0)
         return PathResult(cells, () if start == end else (end,), cost)
-
-    def _path_cells(self, indices: list[int]) -> tuple[Cell, ...]:
-        cells = self._cells
-        width = self.game_map.width
-        return tuple(
-            cells[index]
-            if index in cells
-            else cells.setdefault(index, (index % width, index // width))
-            for index in indices
-        )
-
-    def clear_segment(self, start: Point, end: Point, blocked: frozenset[Cell]) -> bool:
-        return _clear_segment(
-            self._cost_grid,
-            self.obstacle_mask(blocked),
-            float(start.x),
-            float(start.y),
-            float(end.x),
-            float(end.y),
-        )
-
-    def passable_segment(self, start: Point, end: Point, blocked: frozenset[Cell]) -> bool:
-        return _clear_segment(
-            self._cost_grid,
-            self.obstacle_mask(blocked),
-            float(start.x),
-            float(start.y),
-            float(end.x),
-            float(end.y),
-            inf,
-        )
 
     def disc_segment(
         self,
@@ -438,49 +430,22 @@ class RoutingService:
             0.0,
         )
         assert len(branch_cells), "certified group branch must remain passable"
-        cells = self._path_cells(indices[: last + 1].tolist() + branch_cells[1:].tolist())
-        centers = self._centers
+        retained = np.concatenate((indices[: last + 1], branch_cells[1:]))
         center_count = min(branch_index + 1, max(0, len(indices) - 2))
-        waypoints = tuple(
-            centers[cell]
-            if cell in centers
-            else centers.setdefault(cell, Point(cell[0] + 0.5, cell[1] + 0.5))
-            for cell in cells[1 : center_count + 1]
+        cells, waypoints = _native.path_nodes(
+            retained, self.game_map.width, self._cells, self._centers, center_count
         )
         if branch_index >= len(indices) - 2:
             waypoints += (goal,)
         waypoints += (target,)
         return PathResult(cells, waypoints, cost)
 
-    def visible_waypoints(
-        self,
-        starts: list[Point],
-        paths: list[list[Point]],
-        blocked: frozenset[Cell],
-        radii: list[float] | None = None,
-    ) -> IntArray:
-        """Each reader checks up to sixteen candidates against one obstacle snapshot."""
-        windows = [path[1 : 1 + LOOKAHEAD_WAYPOINT_LIMIT] for path in paths]
-        points = point_coordinates(list(chain.from_iterable(windows)))
-        lengths = list(map(len, windows))
-        queries = np.empty((len(starts), 5), dtype=np.float64)
-        point_coordinates(starts, queries[:, :2])
-        queries[:, 2] = 0.0 if radii is None else radii
-        ends = np.cumsum(lengths, dtype=np.int64)
-        queries[:, 4] = ends
-        if len(queries):
-            queries[0, 3] = 0
-            queries[1:, 3] = ends[:-1]
-        return self.visible_waypoint_rows(queries, points, blocked)
-
     def visible_waypoint_rows(
         self, queries: FloatArray, points: FloatArray, blocked: frozenset[Cell]
     ) -> IntArray:
-        """Rows are x, y, radius, start, stop and optionally the route endpoint.
-
-        Embedded endpoints need an individual obstacle exemption. Return -1 for
-        those rows so the caller can resolve them with the adjusted mask.
-        """
+        """Rows give x, y, radius, window start/stop and the route endpoint."""
+        if queries.ndim != 2 or queries.shape[1] != 7 or points.ndim != 2 or points.shape[1] != 2:
+            raise ValueError("invalid waypoint array shape")
         return _visible_waypoints(queries, self._cost_grid, self.obstacle_mask(blocked), points)
 
     def nearest_cell(self, point: Point, blocked: frozenset[Cell]) -> Cell:
@@ -500,7 +465,13 @@ class RoutingService:
         return index % self.game_map.width, index // self.game_map.width
 
     def reachable_cells(self, anchor: Cell, blocked: frozenset[Cell]) -> BoolArray:
-        return _reachable_cells(self.obstacle_mask(blocked), *anchor)
+        regions = self._connection_regions(blocked)
+        x, y = anchor
+        label = regions[y, x]
+        if label < 0:
+            raise ValueError("gathering anchor must be passable")
+        reached: BoolArray = regions == label
+        return reached
 
     def gathering_candidates(
         self,
@@ -584,8 +555,7 @@ class RoutingService:
     ) -> list[PathResult | PathfindingError]:
         """Only isolated A* searches can run concurrently. Keep LRU and world writes serial."""
         results: dict[int, PathResult | PathfindingError] = {}
-        cold: list[tuple[int, int, BoolArray]] = []
-        slots: list[int] = []
+        cold: dict[tuple[int, frozenset[Cell]], list[int]] = {}
         width = self.game_map.width
         for i, (start, goal, blocked) in enumerate(requests):
             try:
@@ -593,34 +563,58 @@ class RoutingService:
                 end = int(goal.y) * width + int(goal.x)
                 if ((end,), blocked) in self._fields:
                     results[i] = self.shared_path(start, goal, blocked)
-                    continue
-                cold.append((int(start.y) * width + int(start.x), end, self.obstacle_mask(blocked)))
-                slots.append(i)
+                else:
+                    cold.setdefault((end, blocked), []).append(i)
             except PathfindingError as error:
                 results[i] = error.with_traceback(None)
         if not cold:
             return list(results.values())
 
         terrain, step = self._cost_grid, self._heuristic_step
+        # Start long searches first. A nearby follower may already be settled.
+        jobs = []
+        for (goal_cell, mask), slots in cold.items():
 
-        def search(_: int, begin: int, stop: int) -> list[tuple[IntArray, FloatArray, float, int]]:
-            return [
-                _directed_path(terrain, mask, start, goal, step)
-                for start, goal, mask in cold[begin:stop]
-            ]
+            def distance(slot: int, end: int = goal_cell) -> int:
+                point = requests[slot][0]
+                return abs(int(point.x) - end % width) + abs(int(point.y) - end // width)
 
-        batches = (
-            run_numeric_chunks(len(cold), search)
-            if len(cold) >= 4 and terrain.size >= 4096
-            else (search(0, 0, len(cold)),)
+            slots.sort(key=distance, reverse=True)
+            starts = tuple(int(requests[i][0].y) * width + int(requests[i][0].x) for i in slots)
+            jobs.append((distance(slots[0]), goal_cell, self.obstacle_mask(mask), starts, slots))
+        jobs.sort(key=lambda job: job[0], reverse=True)
+        pending = deque(jobs)
+        lanes = min(NUMERIC_QUERY_CHUNKS, len(jobs)) if terrain.size >= 4096 else 1
+        while len(self._repair_scratch) < lanes:
+            self._repair_scratch.append(_RepairScratch.allocate(terrain.size))
+        paths: dict[int, tuple[IntArray, FloatArray, float]] = {}
+
+        def search(part: int, _begin: int, _stop: int) -> int:
+            costs, ranks, positions, heap, following = self._repair_scratch[part]
+            total = 0
+            while True:
+                try:
+                    _, end, mask, starts, slots = pending.popleft()
+                except IndexError:
+                    return total
+                costs[end], positions[end], heap[0], following[end] = 0.0, 0, end, -1
+                expanded, prices = _native.expand_field(
+                    terrain, mask, costs, following, heap, positions, 1, starts, step, ranks
+                )
+                total += expanded
+                for slot, origin, price in zip(slots, starts, prices, strict=True):
+                    if price == inf:
+                        raise RuntimeError("connected route has no path")
+                    indices, prefixes = _extract_path(terrain, following, origin)
+                    paths[slot] = indices, prefixes, price
+
+        self.expanded_cell_count += (
+            sum(run_numeric_chunks(lanes, search, chunks=lanes)) if lanes > 1 else search(0, 0, 1)
         )
-        self.field_build_count += len(cold)
-        for slot, (indices, prefixes, cost, expanded) in zip(
-            slots, chain.from_iterable(batches), strict=True
-        ):
-            self.expanded_cell_count += expanded
-            start, goal, _ = requests[slot]
-            results[slot] = self._materialize_path(start, goal, indices, prefixes, cost)
+        self.field_build_count += len(jobs)
+        for slot, (start, goal, _) in enumerate(requests):
+            if slot in paths:
+                results[slot] = self._materialize_path(start, goal, *paths[slot])
         return [results[i] for i in range(len(requests))]
 
     def _shared_path_data(
@@ -682,7 +676,7 @@ class RoutingService:
             prepared.search_field = field
         costs, following = field.costs, field.following
         if field.positions[index] != -2:
-            field.size, expanded = _expand_field(
+            field.size, expanded, _ = _native.expand_field(
                 self._cost_grid,
                 self.obstacle_mask(blocked),
                 costs,
@@ -691,7 +685,6 @@ class RoutingService:
                 field.positions,
                 field.size,
                 index,
-                0.0,
             )
             self.expanded_cell_count += expanded
             if allowance is not None and allowance.search_remaining is not None:
@@ -713,15 +706,10 @@ class RoutingService:
         prefix_costs: FloatArray,
         cost: float,
     ) -> PathResult:
-        cells = self._path_cells(indices.tolist())
         # Cell centers keep every turn inside a passable cell. Continuous steering may
         # shorten these segments only after checking the intervening terrain.
-        centers = self._centers
-        waypoints = tuple(
-            centers[cell]
-            if cell in centers
-            else centers.setdefault(cell, Point(cell[0] + 0.5, cell[1] + 0.5))
-            for cell in cells[1:-1]
+        cells, waypoints = _native.path_nodes(
+            indices, self.game_map.width, self._cells, self._centers, max(0, len(indices) - 2)
         )
         if start != goal:
             waypoints += (goal,)
@@ -771,27 +759,37 @@ def _connected_points(regions: IntArray, starts: FloatArray, goals: FloatArray) 
 def _label_regions(blocked: BoolArray) -> IntArray:
     height, width = blocked.shape
     regions = np.full((height, width), -1, dtype=np.int64)
-    queue = np.empty(height * width, dtype=np.int64)
-    for start in range(height * width):
-        x, y = start % width, start // width
-        if blocked[y, x] or regions[y, x] != -1:
-            continue
-        queue[0], regions[y, x] = start, start
-        read, size = 0, 1
-        while read < size:
-            index = queue[read]
-            read += 1
-            x, y = index % width, index // width
-            for nx, ny in ((x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)):
-                if (
-                    0 <= nx < width
-                    and 0 <= ny < height
-                    and not blocked[ny, nx]
-                    and regions[ny, nx] == -1
-                ):
-                    regions[ny, nx] = start
-                    queue[size] = ny * width + nx
-                    size += 1
+    # Assign one label per horizontal run. Only a shared column with the
+    # previous row can join two runs. Parents always point to earlier labels.
+    parents = np.empty(height * width, dtype=np.int64)
+    count = 0
+    for y in range(height):
+        label = -1
+        for x in range(width):
+            if blocked[y, x]:
+                label = -1
+                continue
+            above = regions[y - 1, x] if y else -1
+            if label < 0:
+                label = above
+                if label < 0:
+                    label = count
+                    parents[count] = count
+                    count += 1
+            elif above >= 0 and above != label:
+                while parents[above] != above:
+                    above = parents[above]
+                while parents[label] != label:
+                    label = parents[label]
+                parents[max(above, label)] = min(above, label)
+                label = min(above, label)
+            regions[y, x] = label
+    for i in range(count):
+        parents[i] = parents[parents[i]]
+    for y in range(height):
+        for x in range(width):
+            if regions[y, x] >= 0:
+                regions[y, x] = parents[regions[y, x]]
     return regions
 
 
@@ -892,131 +890,6 @@ def _segment_path(
     return cells[:size], cost + correction
 
 
-@compile_numeric
-def _expand_field(
-    terrain_costs: FloatArray,
-    blocked: BoolArray,
-    costs: FloatArray,
-    following: IntArray,
-    heap: IntArray,
-    positions: IntArray,
-    size: int,
-    stop: int,
-    heuristic_step: float,
-) -> tuple[int, int]:
-    """Expand a shared Dijkstra frontier or an isolated single-goal A* frontier."""
-    width = terrain_costs.shape[1]
-    terrain = terrain_costs.ravel()
-    obstacles = blocked.ravel()
-    ranks = costs
-    stop_x, stop_y = stop % width, stop // width
-    if heuristic_step:
-        ranks = np.empty_like(costs)
-        # The directed search is created with a single goal and never resumed.
-        seed = heap[0]
-        ranks[seed] = heuristic_step * (abs(seed % width - stop_x) + abs(seed // width - stop_y))
-    expanded = 0
-    while size:
-        current = heap[0]
-        size -= 1
-        if size:
-            last = heap[size]
-            last_cost = ranks[last]
-            offset = 0
-            while offset * 2 + 1 < size:
-                child = offset * 2 + 1
-                if child + 1 < size:
-                    left, right = heap[child], heap[child + 1]
-                    if ranks[right] < ranks[left] or (ranks[right] == ranks[left] and right < left):
-                        child += 1
-                candidate_index = heap[child]
-                if last_cost < ranks[candidate_index] or (
-                    last_cost == ranks[candidate_index] and last < candidate_index
-                ):
-                    break
-                heap[offset] = candidate_index
-                positions[candidate_index] = offset
-                offset = child
-            heap[offset], positions[last] = last, offset
-        positions[current] = -2
-        expanded += 1
-        x = current % width
-        candidate = costs[current] + terrain[current]
-        left = current - 1 if x else -1
-        right = current + 1 if x + 1 < width else -1
-        for neighbor in (current - width, left, right, current + width):
-            if not 0 <= neighbor < len(costs) or obstacles[neighbor]:
-                continue
-            if heuristic_step and candidate == costs[neighbor]:
-                # Match the predecessor a cost/ID ordered Dijkstra heap visits first.
-                old = following[neighbor]
-                if costs[current] < costs[old] or (costs[current] == costs[old] and current < old):
-                    following[neighbor] = current
-            elif candidate < costs[neighbor]:
-                costs[neighbor] = candidate
-                rank = candidate
-                if heuristic_step:
-                    rank += heuristic_step * (
-                        abs(neighbor % width - stop_x) + abs(neighbor // width - stop_y)
-                    )
-                    ranks[neighbor] = rank
-                following[neighbor] = current
-                offset = positions[neighbor]
-                if offset == -1:
-                    offset = size
-                    size += 1
-                while offset:
-                    parent = (offset - 1) // 2
-                    parent_index = heap[parent]
-                    if ranks[parent_index] < rank or (
-                        ranks[parent_index] == rank and parent_index < neighbor
-                    ):
-                        break
-                    heap[offset], positions[parent_index] = parent_index, offset
-                    offset = parent
-                heap[offset], positions[neighbor] = neighbor, offset
-        if current == stop:
-            break
-    return size, expanded
-
-
-@compile_numeric
-def _directed_path(
-    terrain: FloatArray, mask: BoolArray, start: int, goal: int, step: float
-) -> tuple[IntArray, FloatArray, float, int]:
-    """Private frontier for one connected pair. Only the extracted route escapes."""
-    costs = np.full(terrain.size, inf)
-    positions = np.full(terrain.size, -1, dtype=np.int64)
-    heap = np.empty(terrain.size, dtype=np.int64)
-    following = np.empty(terrain.size, dtype=np.int64)
-    costs[goal], positions[goal], heap[0], following[goal] = 0.0, 0, goal, -1
-    _, expanded = _expand_field(terrain, mask, costs, following, heap, positions, 1, start, step)
-    if costs[start] == inf:
-        raise RuntimeError("connected route has no path")
-    indices, prefixes = _extract_path(terrain, following, start)
-    return indices, prefixes, costs[start], expanded
-
-
-@compile_numeric
-def _reachable_cells(blocked: BoolArray, ax: int, ay: int) -> BoolArray:
-    height, width = blocked.shape
-    reached = np.zeros((height, width), dtype=np.bool_)
-    queue = np.empty(width * height, dtype=np.int64)
-    queue[0] = ay * width + ax
-    reached[ay, ax] = True
-    head, tail = 0, 1
-    while head < tail:
-        current = queue[head]
-        head += 1
-        x, y = current % width, current // width
-        for nx, ny in ((x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)):
-            if 0 <= nx < width and 0 <= ny < height and not blocked[ny, nx] and not reached[ny, nx]:
-                reached[ny, nx] = True
-                queue[tail] = ny * width + nx
-                tail += 1
-    return reached
-
-
 def passable_segment_cells(
     game_map: GameMap, start: Point, end: Point, blocked: frozenset[Cell] = frozenset()
 ) -> tuple[Cell, ...] | None:
@@ -1066,7 +939,7 @@ def _clear_segment(
     ay: float,
     bx: float,
     by: float,
-    maximum_cost: float = 1.0,
+    maximum_cost: float,
     radius: float = 0.0,
 ) -> bool:
     """Exact DDA lookahead without allocating a cell list on every movement tick."""
@@ -1217,23 +1090,38 @@ def _visible_waypoints(
     points: FloatArray,
 ) -> IntArray:
     result = np.zeros(len(queries), dtype=np.int64)
+    height, width = blocked.shape
+    # Each parallel chunk gets a private mask only if a building covers a route
+    # endpoint. Restore both cells after each row, keeping impassable terrain.
+    mask = blocked
+    private = False
     for index in range(len(queries)):
         ax, ay, radius = queries[index, 0], queries[index, 1], queries[index, 2]
         start, end = queries[index, 3], queries[index, 4]
-        if queries.shape[1] == 7:
-            gx, gy = queries[index, 5], queries[index, 6]
-            height, width = blocked.shape
-            if not (0 <= ax < width and 0 <= ay < height and 0 <= gx < width and 0 <= gy < height):
-                raise ValueError("route endpoint outside map")
-            if blocked[int(ay), int(ax)] or blocked[int(gy), int(gx)]:
-                result[index] = -1
-                continue
+        gx, gy = queries[index, 5], queries[index, 6]
+        if not (0 <= ax < width and 0 <= ay < height and 0 <= gx < width and 0 <= gy < height):
+            raise ValueError("route endpoint outside map")
+        if not 0 <= start <= end <= len(points):
+            raise ValueError("invalid waypoint window")
+        sx, sy, ex, ey = int(ax), int(ay), int(gx), int(gy)
+        embedded = blocked[sy, sx] or blocked[ey, ex]
+        if embedded:
+            if not private:
+                mask = blocked.copy()
+                private = True
+            mask[sy, sx] = np.isinf(costs[sy, sx])
+            mask[ey, ex] = np.isinf(costs[ey, ex])
         for candidate in range(int(end) - 1, int(start) - 1, -1):
             bx, by = points[candidate]
+            if not (0 <= bx < width and 0 <= by < height):
+                raise ValueError("waypoint outside map")
             # Forest is slower terrain, not an obstruction. Permit equal-cost
             # shortcuts inside it while retaining the cheaper route around it.
             maximum = max(1.0, costs[floor(ay), floor(ax)], costs[floor(by), floor(bx)])
-            if _clear_segment(costs, blocked, ax, ay, bx, by, maximum, radius):
+            if _clear_segment(costs, mask, ax, ay, bx, by, maximum, radius):
                 result[index] = candidate - int(start) + 1
                 break
+        if embedded:
+            mask[sy, sx] = blocked[sy, sx]
+            mask[ey, ex] = blocked[ey, ex]
     return result

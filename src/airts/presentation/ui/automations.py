@@ -17,10 +17,12 @@ from airts.contracts.automations import (
     ProductionParameters,
 )
 from airts.presentation.metrics import PresentationMetrics
+from airts.presentation.palette import TEAM_COLORS
 from airts.presentation.ui import theme
 from airts.presentation.ui.drawing import UiPainter
 from airts.simulation import Simulation
 from airts.systems.economy import income_per_second
+from airts.systems.skirmish import owner_status
 
 AUTOMATION_ROW_HEIGHT = 34
 AUTOMATION_SCROLLBAR_MIN_THUMB_HEIGHT = 32
@@ -118,6 +120,26 @@ def draw_battlefield_status(view: AutomationsView, screen: pygame.Surface) -> py
     return region
 
 
+def roster_rect(view: AutomationsView) -> pygame.Rect:
+    panel = view.left_panel_rect
+    height = 36 + len(view.simulation.game_map.match_slots) * 23
+    return pygame.Rect(panel.x + 10, panel.bottom - height - 10, panel.width - 20, height)
+
+
+def _draw_roster(view: AutomationsView, screen: pygame.Surface, rect: pygame.Rect) -> None:
+    theme.frame(screen, rect, theme.TRACK)
+    x, y = rect.x + 9, rect.y + 9
+    view.ui.small_text(screen, "MATCH STATUS", (x, y), theme.MUTED)
+    for slot in view.simulation.game_map.match_slots:
+        y += 23
+        color = TEAM_COLORS[slot.team]
+        screen.fill(color, (x, y + 3, 4, 12))
+        view.ui.small_text(screen, slot.owner_id, (x + 12, y), theme.TEXT)
+        view.ui.small_text(screen, f"Team {slot.team}", (rect.x + rect.width * 36 // 100, y), color)
+        status = owner_status(view.simulation, slot.owner_id)
+        view.ui.small_text(screen, status, (rect.x + rect.width * 63 // 100, y), theme.MUTED)
+
+
 def draw_panel(
     view: AutomationsView,
     screen: pygame.Surface,
@@ -133,30 +155,31 @@ def draw_panel(
         theme.panel(screen, panel)
     screen.set_clip(previous_clip)
     x = 16
-    y = 14
-    view.ui.text(screen, "AIRTS", (x, y), theme.TEXT)
-    pause = pygame.Rect(panel.right - 90, y - 2, 74, 26)
-    view.ui.button(screen, pause, "Resume" if view.paused else "Pause")
+    theme.insignia(screen, x, 10)
+    view.ui.text(screen, "AIRTS", (x + 28, 10), theme.TEXT)
+    pause = pygame.Rect(panel.right - 87, 6, 79, 26)
+    view.ui.button(screen, pause, "Resume" if view.paused else "Pause", active=view.paused)
     view._command_buttons.append((pause, "pause_game"))
-    y += 28
     draw_battlefield_status(view, screen)
-    y += 25
-    for line in view.ui.wrap(view.notice, 46):
-        view.ui.small_text(screen, line, (x, y), theme.ACCENT)
-        y += 18
-    y += 7
-    help_button = pygame.Rect(x, y, 72, 26)
-    view.ui.button(screen, help_button, "Help")
-    view._command_buttons.append((help_button, "help"))
-    y += 38
+    width = panel.width - 32
+    y = 68
+    theme.frame(screen, pygame.Rect(x, y, width, 34), theme.TRACK)
+    pygame.draw.polygon(
+        screen,
+        theme.SUCCESS,
+        [(x + 10, y + 16), (x + 16, y + 9), (x + 22, y + 16), (x + 16, y + 23)],
+    )
     view.ui.small_text(
         screen,
-        f"Resources: {view.simulation.resources.get('player', 0)} "
-        f"(+{income_per_second(view.simulation, 'player')})",
-        (x, y),
+        view.ui.fit_small_text(
+            f"Resources: {view.simulation.resources.get('player', 0)} "
+            f"(+{income_per_second(view.simulation, 'player')})",
+            width - 36,
+        ),
+        (x + 30, y + 17 - view.ui.small_font.get_height() // 2),
         theme.SUCCESS,
     )
-    y += 20
+    y += 42
     if view.show_ai_income:
         for owner_id, balance in sorted(view.simulation.resources.items()):
             if owner_id == "player":
@@ -168,8 +191,23 @@ def draw_panel(
                 theme.MUTED,
             )
             y += 20
-    view.ui.text(screen, "Automations", (x, y), theme.TEXT)
-    y += 25
+    line_height = max(17, view.ui.small_font.get_linesize())
+    lines = view.ui.wrap(view.notice, width)
+    if view.simulation.game_map.match_slots:
+        # Leave space for all three tabs, the repair toggle and at least one order.
+        room = roster_rect(view).top - y - 86 - round(70 * view.ui_scale)
+        limit = max(1, room // line_height)
+        if len(lines) > limit:
+            lines = lines[: limit - 1] + [" ".join(lines[limit - 1 :])]
+    for line in lines:
+        view.ui.small_text(screen, view.ui.fit_small_text(line, width), (x, y), theme.ACCENT)
+        y += line_height
+    y += 12
+    view.ui.text(screen, "Automations", (x, y + 3), theme.TEXT)
+    help_button = pygame.Rect(panel.right - 72, y, 56, 24)
+    view.ui.button(screen, help_button, "Help")
+    view._command_buttons.append((help_button, "help"))
+    y += 34
     groups = (
         (None, "Units"),
         (AutomationKind.PRODUCTION, "Produce"),
@@ -210,7 +248,11 @@ def draw_panel(
     list_top = y
     view.automation_panel.list_top = list_top
     row_height = round(AUTOMATION_ROW_HEIGHT * view.ui_scale)
-    list_bottom = max(list_top + row_height, panel.bottom - 16)
+    list_bottom = panel.bottom - 16
+    if view.simulation.game_map.match_slots:
+        roster = roster_rect(view)
+        _draw_roster(view, screen, roster)
+        list_bottom = roster.top - 6
     view.automation_panel.visible_rows = max(1, (list_bottom - list_top) // row_height)
     clamp_scroll(
         view,
@@ -236,7 +278,7 @@ def draw_panel(
         track.height
         if total_rows <= view.automation_panel.visible_rows
         else max(
-            AUTOMATION_SCROLLBAR_MIN_THUMB_HEIGHT,
+            min(AUTOMATION_SCROLLBAR_MIN_THUMB_HEIGHT, track.height // 2),
             round(track.height * view.automation_panel.visible_rows / total_rows),
         )
     )
@@ -251,6 +293,20 @@ def draw_panel(
     if has_overflow:
         pygame.draw.rect(screen, theme.ACCENT, thumb, border_radius=0)
         pygame.draw.rect(screen, theme.TEXT, thumb, 2, border_radius=0)
+    if not live_automations:
+        hint = {
+            None: "No unit orders",
+            AutomationKind.PRODUCTION: "No production orders",
+            AutomationKind.CONSTRUCTION: "No construction orders",
+        }[view.automation_panel.group]
+        screen.fill(theme.TRACK, (x, y, width, row_height))
+        view.ui.small_text(
+            screen,
+            hint,
+            (x + 9, y + (row_height - view.ui.small_font.get_height()) // 2),
+            theme.MUTED,
+        )
+        y += row_height
     for automation in visible_automations:
         height = round(26 * view.ui_scale)
         gap = round(4 * view.ui_scale)
@@ -264,11 +320,16 @@ def draw_panel(
             cancel.left - round(28 * view.ui_scale) - gap, y, round(28 * view.ui_scale), height
         )
         action = "resume" if automation.status is AutomationStatus.PAUSED else "pause"
-        name = pygame.Rect(x, y, max(1, toggle.left - x - 5), 26)
+        screen.fill(theme.HEADER, (x, y, toggle.x - x - 4, height))
+        screen.fill(
+            theme.ACCENT if automation.status is AutomationStatus.PAUSED else theme.SUCCESS,
+            (x, y + 4, 3, height - 8),
+        )
+        name = pygame.Rect(x + 8, y, max(1, toggle.left - x - 15), height)
         view.ui.small_text(
             screen,
             view.ui.fit_small_text(automation.title, name.width),
-            (x, y + 5),
+            (name.x, name.centery - view.ui.small_font.get_height() // 2),
             theme.MUTED if automation.status is AutomationStatus.PAUSED else theme.TEXT,
         )
         view.ui.button(screen, toggle, ">" if action == "resume" else "||")

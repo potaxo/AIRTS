@@ -1,5 +1,6 @@
 """Fixed artillery impacts, splash falloff, casualties and save/replay continuation."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,16 @@ def test_target_can_turn_away_after_predicted_ground_shot(kind: EntityKind) -> N
         assert shell.destination == destination
     assert simulation.entities["target"].health == 80
     assert simulation.projectile_traces[-1].points[-1] == destination
+
+
+def test_replacement_does_not_inherit_velocity_from_a_matching_id() -> None:
+    simulation = moving_artillery_simulation(EntityKind.ARTILLERY)
+    simulation.advance()
+    target = simulation.entities["target"]
+    assert movement.observed_velocity(simulation, target) != (0, 0)
+    replacement = replace(target)
+    simulation.entities["target"] = replacement
+    assert movement.observed_velocity(simulation, replacement) == (0, 0)
 
 
 def test_stopped_target_has_no_stale_lead() -> None:

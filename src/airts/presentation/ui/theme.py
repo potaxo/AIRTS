@@ -4,49 +4,71 @@ import pygame
 
 from airts.presentation.palette import Color
 
-BACKGROUND: Color = (19, 25, 23)
-PANEL: Color = (28, 35, 32)
-HEADER: Color = (39, 48, 43)
-EDGE: Color = (82, 96, 83)
-HIGHLIGHT: Color = (108, 123, 102)
-SHADOW: Color = (12, 18, 16)
-BUTTON: Color = (51, 63, 54)
-BUTTON_ACTIVE: Color = (75, 73, 48)
-TEXT: Color = (232, 234, 216)
-MUTED: Color = (169, 186, 169)
-ACCENT: Color = (229, 190, 105)
-SUCCESS: Color = (116, 211, 159)
-TRACK: Color = (41, 50, 44)
+BACKGROUND: Color = (10, 19, 25)
+PANEL: Color = (16, 29, 36)
+HEADER: Color = (24, 43, 51)
+EDGE: Color = (54, 80, 88)
+HIGHLIGHT: Color = (81, 111, 117)
+SHADOW: Color = (7, 16, 21)
+BUTTON: Color = (32, 54, 64)
+BUTTON_ACTIVE: Color = (70, 59, 38)
+TEXT: Color = (238, 244, 239)
+MUTED: Color = (161, 186, 195)
+ACCENT: Color = (255, 191, 89)
+SUCCESS: Color = (99, 225, 173)
+TRACK: Color = (11, 23, 30)
+CYAN: Color = (103, 208, 223)
+
+
+def insignia(screen: pygame.Surface, x: int, y: int) -> None:
+    for i in (0, 7):
+        pygame.draw.polygon(
+            screen,
+            ACCENT,
+            [
+                (x, y + i + 6),
+                (x + 10, y + i),
+                (x + 20, y + i + 6),
+                (x + 20, y + i + 10),
+                (x + 10, y + i + 4),
+                (x, y + i + 10),
+            ],
+        )
+
+
+def brackets(
+    screen: pygame.Surface, rect: pygame.Rect, color: Color, length: int = 7, width: int = 1
+) -> None:
+    for x, edge_x in ((rect.left, rect.left), (rect.right - length, rect.right - width)):
+        for y, edge_y in ((rect.top, rect.top), (rect.bottom - length, rect.bottom - width)):
+            screen.fill(color, (x, edge_y, length, width))
+            screen.fill(color, (edge_x, y, width, length))
 
 
 def frame(screen: pygame.Surface, rectangle: pygame.Rect, color: Color) -> None:
-    """Hard pixel edges with a raised top and recessed lower edge."""
-    pygame.draw.rect(screen, color, rectangle)
+    screen.fill(color, rectangle)
     pygame.draw.rect(screen, EDGE, rectangle, 1)
-    if rectangle.width > 4 and rectangle.height > 4:
-        pygame.draw.line(screen, HIGHLIGHT, rectangle.topleft, (rectangle.right - 2, rectangle.top))
+    if color == BUTTON:
+        pygame.draw.line(screen, HIGHLIGHT, rectangle.topleft, (rectangle.right - 1, rectangle.top))
         pygame.draw.line(
             screen,
             SHADOW,
-            (rectangle.left + 1, rectangle.bottom - 2),
-            (rectangle.right - 2, rectangle.bottom - 2),
+            (rectangle.left, rectangle.bottom - 1),
+            (rectangle.right - 1, rectangle.bottom - 1),
         )
 
 
 def panel(screen: pygame.Surface, rectangle: pygame.Rect) -> None:
     frame(screen, rectangle, PANEL)
-    header = pygame.Rect(rectangle.x + 1, rectangle.y + 1, rectangle.width - 2, 37)
-    header.height = min(header.height, max(0, rectangle.height - 2))
-    pygame.draw.rect(screen, HEADER, header)
-    pygame.draw.line(
-        screen,
-        ACCENT,
-        (rectangle.left + 2, rectangle.top + 2),
-        (rectangle.right - 3, rectangle.top + 2),
-        2,
-    )
+    header = rectangle.inflate(-2, -2)
+    header.height = min(37, header.height)
+    screen.fill(HEADER, header)
+    screen.fill(ACCENT, (header.left, header.top + 7, 3, header.height - 14))
+    for offset in range(10, 29, 6):
+        x = header.right - offset
+        pygame.draw.line(screen, EDGE, (x, header.y + 13), (x - 5, header.y + 22), 2)
 
 
 def active_border(screen: pygame.Surface, rectangle: pygame.Rect, color: Color = ACCENT) -> None:
-    pygame.draw.rect(screen, color, rectangle, 2)
-    pygame.draw.rect(screen, color, (rectangle.x + 3, rectangle.y + 4, 3, rectangle.height - 8))
+    pygame.draw.rect(screen, color, rectangle, 1)
+    pygame.draw.rect(screen, color, (rectangle.x, rectangle.bottom - 3, rectangle.width, 3))

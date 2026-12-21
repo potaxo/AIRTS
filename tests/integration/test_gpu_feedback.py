@@ -180,21 +180,27 @@ def test_gpu_building_line_preview_tracks_draft_without_dirtying_ui_texture() ->
     try:
         feedback.draw(app, app.window_size)
         key = app._opengl_overlay_key()
-        values = array("f")
-        values.frombytes(feedback.shapes.write.call_args.args[0])
-        preview = [
-            tuple(values[i : i + 18]) for i in range(0, len(values), 18) if values[i + 13] == 3
-        ]
         width, height = EntityKind.TURRET.profile.footprint
-        assert [v[:4] for v in preview] == [
-            (x + width / 2, 24 + height / 2, width / 2, height / 2) for x in range(6, 15, width)
-        ]
+
+        def check_previews(end: int) -> None:
+            values = array("f")
+            values.frombytes(feedback.shapes.write.call_args.args[0])
+            # The circular resource rim also has a three-pixel stroke.
+            preview = [
+                tuple(values[i : i + 4])
+                for i in range(0, len(values), 18)
+                if values[i + 12] == 0 and values[i + 13] == 3
+            ]
+            assert preview == [
+                (x + width / 2, 24 + height / 2, width / 2, height / 2)
+                for x in range(6, end + 1, width)
+            ]
+
+        check_previews(14)
         app.building_line_draft.end = Point(10, 24)
         feedback.draw(app, app.window_size)
         assert app._opengl_overlay_key() == key
-        values = array("f")
-        values.frombytes(feedback.shapes.write.call_args.args[0])
-        assert sum(values[i + 13] == 3 for i in range(0, len(values), 18)) == (10 - 6) // width + 1
+        check_previews(10)
     finally:
         feedback.release()
 

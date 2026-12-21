@@ -116,6 +116,18 @@ class PatrolParameters:
             )
         )
 
+    def uses_lanes(self, count: int) -> bool:
+        return count >= 16 and (
+            (
+                self.uses_corner_quadrants
+                and all(
+                    point.x == self.waypoints[i - 1].x or point.y == self.waypoints[i - 1].y
+                    for i, point in enumerate(self.waypoints)
+                )
+            )
+            or (isinstance(self.target, PolylineTarget) and len(self.waypoints) == 2)
+        )
+
     def arrival_areas(
         self, body_radius: float, member_count: int, game_map: GameMap
     ) -> tuple[PatrolArrival, ...]:
@@ -379,14 +391,6 @@ class Automation:
         self.reason_code = reason_code
         self.modified_tick = tick
         self.transition_history.append(AutomationTransition(tick, previous, status, reason_code))
-
-    def take_next_waypoint(self, entity_id: str) -> Point:
-        if not isinstance(self.parameters, PatrolParameters):
-            raise TypeError("only patrol automations have cyclic waypoints")
-        index = self.parameters.waypoint_indices[entity_id]
-        waypoint = self.parameters.waypoints[index]
-        self.parameters.waypoint_indices[entity_id] = (index + 1) % len(self.parameters.waypoints)
-        return waypoint
 
     def remove_entity(self, entity_id: str) -> None:
         self.remove_entities(frozenset({entity_id}))

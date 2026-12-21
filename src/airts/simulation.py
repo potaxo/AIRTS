@@ -7,8 +7,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from gc import collect as collect_garbage
-from math import hypot, sqrt
-from operator import attrgetter
+from math import sqrt
 
 import airts._native as _native
 from airts.contracts.automations import (
@@ -99,13 +98,11 @@ from airts.systems import skirmish as skirmish_system
 from airts.systems import upgrades as upgrade_system
 from airts.systems.assignment_state import state_for_assignment
 from airts.systems.repair_positions import service_route
-from airts.world._numeric import BoolArray, FloatArray
+from airts.world._numeric import BoolArray
 from airts.world.entities import (
     Entity,
-    OrderKind,
     Projectile,
     ProjectileTrace,
-    UnitOrder,
     UnitState,
 )
 from airts.world.map import Cell, GameMap, OccupancyGrid, Terrain
@@ -119,6 +116,10 @@ from airts.world.visibility import VisibilitySystem
 class _GatheringSlots:
     radius: float
     points: tuple[Point, ...]
+
+
+def _production_order(job: Automation) -> tuple[bool, int, str]:
+    return _production_parameters(job).continuous, job.created_tick, job.automation_id
 
 
 class Simulation:
@@ -224,7 +225,7 @@ class Simulation:
         self.projectile_traces: list[ProjectileTrace] = []
         self._command_history: list[dict[str, object]] = []
         self._command_count = 0
-        self._removal_batch: set[str] | None = None
+        self._removal_batch: dict[str, Point] | None = None
         self._removal_formations: dict[tuple[str, SpatialTarget], None] = {}
         self._removal_restart_construction = False
         self._movement_workspace = movement_system.MovementWorkspace(self.entities)
@@ -242,7 +243,12 @@ class Simulation:
             automation_budget=self.TOTAL_AUTOMATION_ROUTE_BUDGET,
             combat_budget=self.COMBAT_PATH_BUDGET,
         )
+        self._world = _native.WorldState()
+        self._opponent_coverage: dict[
+            tuple[str, EntityKind], tuple[Point, list[Point], list[Point], list[Point]]
+        ] = {}
         self._opponent_placement_terrain = opponent_ai.PlacementTerrain(game_map)
+        self._combat_workspace = combat_system.CombatWorkspace()
         self._combat_index: GroupedSpatialIndex | None = None
         self._firing_approaches: OrderedDict[tuple[EntityKind, Point, float], tuple[Point, ...]] = (
             OrderedDict()
@@ -286,16 +292,19 @@ class Simulation:
     @property
     def live_automations(self) -> tuple[Automation, ...]:
         """Automations that still own work and belong in the live management panel."""
+        return self._live_jobs()
 
+    def _live_jobs(self, kind: AutomationKind | None = None) -> tuple[Automation, ...]:
         return tuple(
             automation
             for automation in self._live_automation_candidates
-            if not automation.status.terminal
+            if (kind is None or automation.kind is kind)
+            and not automation.status.terminal
             and (automation.entity_ids or automation.has_future_source)
         )
 
     def _rebuild_live_automations(self, automations: Iterable[Automation]) -> None:
-        """Rebuild the disposable query index on activation, retirement or load."""
+        """Restore live work and per-factory FIFO order from a save."""
         self._live_automation_candidates = tuple(
             sorted(
                 (automation for automation in automations if not automation.status.terminal),
@@ -310,18 +319,35 @@ class Simulation:
                     automation
                 )
         self._production_jobs = {
-            factory: tuple(
-                sorted(
-                    items,
-                    key=lambda job: (
-                        _production_parameters(job).continuous,
-                        job.created_tick,
-                        job.automation_id,
-                    ),
-                )
-            )
-            for factory, items in jobs.items()
+            factory: tuple(sorted(items, key=_production_order)) for factory, items in jobs.items()
         }
+
+    def _update_live_automation(self, job: Automation) -> None:
+        # Keep snapshots immutable for callers iterating during a transition.
+        # New jobs usually lead the newest-first panel. Same-tick IDs sort as
+        # strings, including across a change in the number of digits.
+        live = self._live_automation_candidates
+        retiring = job.status.terminal
+        if retiring:
+            self._live_automation_candidates = tuple(item for item in live if item is not job)
+        else:
+            key = job.created_tick, job.automation_id
+            index = 0
+            while index < len(live) and (live[index].created_tick, live[index].automation_id) > key:
+                index += 1
+            self._live_automation_candidates = live[:index] + (job,) + live[index:]
+        if job.kind is not AutomationKind.PRODUCTION:
+            return
+        factory = _production_parameters(job).factory_id
+        queue = self._production_jobs.get(factory, ())
+        if retiring:
+            queue = tuple(item for item in queue if item is not job)
+        else:
+            queue = tuple(sorted((*queue, job), key=_production_order))
+        if queue:
+            self._production_jobs[factory] = queue
+        else:
+            self._production_jobs.pop(factory, None)
 
     def production_queue(self, factory_id: str) -> tuple[Automation, ...]:
         """Return one factory's unfinished production jobs in FIFO order."""
@@ -483,65 +509,87 @@ class Simulation:
             return automation_control.resume(self, command.automation_id, command.owner_id)
         return automation_control.cancel(self, command.automation_id, command.owner_id)
 
-    def advance(self, ticks: int = 1) -> None:
-        if ticks < 0:
-            raise ValueError("tick count cannot be negative")
-        for _ in range(ticks):
-            if self.game_map.match_slots and self.match_result is not None:
-                break
-            self.tick += 1
-            self._routes.begin_tick()
-            self._movement_step_attempt_count = 0
-            self._collision_pair_check_count = 0
-            self._contact_candidate_count = 0
-            self._contact_component_count = 0
-            self._contact_coordination_work = 0
-            self._contact_blocked_component_count = 0
-            self._movement_replan_count = 0
-            self._opponent_command_count = 0
-            self._opponent_candidate_count = 0
-            self._opponent_forecast_count = 0
-            upgrade_system.advance_upgrades(self)
-            economy_system.generate_income(self)
-            economy_system.generate_developer_income(self)
-            economy_system.spawn_ambient_enemy(self)
-            if self.game_map.match_slots:
-                opponent_ai.drive_opponents(self)
-            unit_orders.drive_order_queues(self)
-            self._drive_automations()
-            repair_system.drive_builders(self)
-            reclamation_system.drive_reclamation(self)
-            # Movement and target ties use the same global ID order. Projectile
-            # resolution can remove entries but cannot add or reorder survivors.
-            ordered = sorted(self.entities.values(), key=attrgetter("entity_id"))
-            movement_system.move_entities(self, ordered)
-            combat_system.drive_projectiles(self)
-            repair_system.drive_hubs(self)
-            if len(ordered) != len(self.entities):
-                ordered = [entity for entity in ordered if entity.entity_id in self.entities]
-            self._update_visibility(combat_system.drive_combat(self, ordered))
-            if self.game_map.match_slots:
-                self.match_result = skirmish_system.evaluate_result(self)
+    def advance(
+        self, ticks: int = 1, *, battle_query: combat_system.BattleQuery | None = None
+    ) -> None:
+        _native.advance(
+            self._world,
+            ticks,
+            self,
+            self._begin_tick,
+            movement_system.move_entities,
+            combat_system.drive_projectiles,
+            self._finish_tick,
+            battle_query,
+            EntityKind.REPAIR_HUB,
+            repair_system.MAX_HEALTH,
+        )
+
+    def _begin_tick(self) -> dict[str, Entity] | None:
+        if self.game_map.match_slots and self.match_result is not None:
+            return None
+        self.tick += 1
+        self._routes.begin_tick()
+        self._movement_step_attempt_count = 0
+        self._collision_pair_check_count = 0
+        self._contact_candidate_count = 0
+        self._contact_component_count = 0
+        self._contact_coordination_work = 0
+        self._contact_blocked_component_count = 0
+        self._movement_replan_count = 0
+        self._opponent_command_count = 0
+        self._opponent_candidate_count = 0
+        self._opponent_forecast_count = 0
+        upgrade_system.advance_upgrades(self)
+        economy_system.generate_income(self)
+        economy_system.generate_developer_income(self)
+        economy_system.spawn_ambient_enemy(self)
+        if self.game_map.match_slots:
+            opponent_ai.drive_opponents(self)
+        unit_orders.drive_order_queues(self)
+        self._drive_automations()
+        repair_system.drive_builders(self)
+        reclamation_system.drive_reclamation(self)
+        return self.entities
+
+    def _finish_tick(
+        self,
+        ordered: list[Entity],
+        owners: set[str],
+        pursuers: list[Entity],
+        hubs: list[Entity],
+        damaged: list[Entity],
+        reclaiming: set[str],
+        battle_query: combat_system.BattleQuery | None,
+    ) -> None:
+        repair_system.drive_hubs(self, hubs, damaged, reclaiming)
+        self._update_visibility(
+            combat_system.drive_combat(self, ordered, owners, pursuers, battle_query)
+        )
+        if self.game_map.match_slots:
+            self.match_result = skirmish_system.evaluate_result(self, owners)
 
     def _drive_automations(self) -> None:
         construction_system.start_next_construction(self)
-        automation_ids = sorted(
-            automation.automation_id
-            for automation in self._live_automation_candidates
-            if automation.status in {AutomationStatus.ACTIVE, AutomationStatus.WAITING}
-        )
-        if automation_ids:
-            offset = self.tick % len(automation_ids)
-            automation_ids = automation_ids[offset:] + automation_ids[:offset]
+        # Freeze eligibility and order, never the status of a job at dispatch.
+        runnable = (AutomationStatus.ACTIVE, AutomationStatus.WAITING)
+        jobs = [job for job in self._live_automation_candidates if job.status in runnable]
+        if not jobs:
+            return
+        jobs.sort(key=lambda job: job.automation_id)
+        offset = self.tick % len(jobs)
+        production = AutomationKind.PRODUCTION
         # Positions and owners are fixed during this pass. Production/construction
         # can add entities between patrols/defenses, so discard snapshots on membership growth.
         queries = automation_execution.AutomationQueries()
         entity_count = len(self.entities)
-        for automation_id in automation_ids:
-            automation = self.automations[automation_id]
-            if automation.status not in {AutomationStatus.ACTIVE, AutomationStatus.WAITING}:
+        for automation in jobs[offset:] + jobs[:offset]:
+            if automation.status not in runnable:
                 continue
-            if automation.kind in {AutomationKind.PATROL, AutomationKind.DEFEND}:
+            if automation.kind is production:
+                production_system.drive_production(self, automation)
+                continue
+            if automation.kind in (AutomationKind.PATROL, AutomationKind.DEFEND):
                 automation_execution.drive_auto_repair(self, automation)
                 if len(self.entities) != entity_count:
                     queries = automation_execution.AutomationQueries()
@@ -550,8 +598,6 @@ class Simulation:
                 automation_execution.drive_patrol(self, automation, queries)
             elif automation.kind is AutomationKind.DEFEND:
                 automation_execution.drive_defend(self, automation, queries)
-            elif automation.kind is AutomationKind.PRODUCTION:
-                production_system.drive_production(self, automation)
             elif automation.kind is AutomationKind.REINFORCEMENT:
                 automation_execution.drive_reinforcement(self, automation)
             elif automation.kind is AutomationKind.ECONOMY:
@@ -599,35 +645,42 @@ class Simulation:
             suspended.remove_entity(entity_id)
             automation_runtime.refresh_gathering_formation(self, suspended)
             automation_assignments.handle_automation_without_entities(self, suspended)
-        for automation in self._live_automation_candidates:
-            if (
-                automation.kind is AutomationKind.CONSTRUCTION
-                and not automation.status.terminal
-                and isinstance(automation.parameters, ConstructionParameters)
-                and automation.parameters.site_entity_id == entity_id
-            ):
-                automation_lifecycle.transition(
-                    self, automation, AutomationStatus.FAILED, "CONSTRUCTION_DESTROYED"
-                )
-                automation_assignments.release_automation(self, automation)
-            elif (
-                automation.kind is AutomationKind.PRODUCTION
-                and not automation.status.terminal
-                and _production_parameters(automation).factory_id == entity_id
-            ):
-                automation_lifecycle.transition(
-                    self, automation, AutomationStatus.FAILED, "SOURCE_ENTITY_REMOVED"
-                )
-            elif (
-                automation.kind is AutomationKind.CONSTRUCTION
-                and not automation.status.terminal
-                and entity_id in automation.entity_ids
-            ):
-                automation.remove_entity(entity_id)
-                if not automation.entity_ids:
+        # Only construction sites, builders and producers can be referenced
+        # by these jobs after current and suspended assignments are detached.
+        if (
+            removed_entity.category is EntityCategory.BUILDING
+            or removed_entity.profile.can_build
+            or removed_entity.kind.production_kinds
+        ):
+            for automation in self._live_automation_candidates:
+                if (
+                    automation.kind is AutomationKind.CONSTRUCTION
+                    and not automation.status.terminal
+                    and isinstance(automation.parameters, ConstructionParameters)
+                    and automation.parameters.site_entity_id == entity_id
+                ):
                     automation_lifecycle.transition(
-                        self, automation, AutomationStatus.FAILED, "BUILDER_UNAVAILABLE"
+                        self, automation, AutomationStatus.FAILED, "CONSTRUCTION_DESTROYED"
                     )
+                    automation_assignments.release_automation(self, automation)
+                elif (
+                    automation.kind is AutomationKind.PRODUCTION
+                    and not automation.status.terminal
+                    and _production_parameters(automation).factory_id == entity_id
+                ):
+                    automation_lifecycle.transition(
+                        self, automation, AutomationStatus.FAILED, "SOURCE_ENTITY_REMOVED"
+                    )
+                elif (
+                    automation.kind is AutomationKind.CONSTRUCTION
+                    and not automation.status.terminal
+                    and entity_id in automation.entity_ids
+                ):
+                    automation.remove_entity(entity_id)
+                    if not automation.entity_ids:
+                        automation_lifecycle.transition(
+                            self, automation, AutomationStatus.FAILED, "BUILDER_UNAVAILABLE"
+                        )
         self.occupancy.remove(entity_id)
         if removed_entity.is_complete:
             economy_system.change_income(
@@ -644,9 +697,9 @@ class Simulation:
                 self.selection.region_ids,
             )
         if self._removal_batch is None:
-            self._clear_removed_references({entity_id})
+            self._clear_removed_references({entity_id: removed_entity.selection_position})
         else:
-            self._removal_batch.add(entity_id)
+            self._removal_batch[entity_id] = removed_entity.selection_position
         self._movement_blocked.discard(entity_id)
         self.events.record(
             self.tick,
@@ -667,7 +720,7 @@ class Simulation:
     def _batch_entity_removals(self) -> Iterator[None]:
         """Resolve deaths immediately; coordinate survivors once at the phase boundary."""
         assert self._removal_batch is None
-        removed_ids: set[str] = set()
+        removed_ids: dict[str, Point] = {}
         self._removal_batch = removed_ids
         try:
             yield
@@ -684,11 +737,12 @@ class Simulation:
             if restart:
                 construction_system.start_next_construction(self)
 
-    def _clear_removed_references(self, removed_ids: set[str]) -> None:
+    def _clear_removed_references(self, positions: dict[str, Point]) -> None:
+        removed_ids = set(positions)
         for opponent in self.opponents.values():
             opponent.remove_entities(removed_ids)
-        gatherings: dict[tuple[str, Point], list[str]] = {}
-        affected = _native.dependents(self.entities, removed_ids)
+        released: list[Entity] = []
+        affected = _native.dependents(self.entities, positions, self.assignments, UnitState.MOVING)
         for key in sorted(affected):
             entity = self.entities[key]
             if entity.order_queue:
@@ -707,22 +761,31 @@ class Simulation:
                         retained_orders.append(order)
                 entity.order_queue = retained_orders
             if entity.attack_target_id in removed_ids:
-                if entity.attack_gather_point is not None:
-                    if entity.formation_leg is not None:
-                        if entity.order_queue:
-                            entity.formation_goal = entity.formation_leg = None
-                    elif not entity.order_queue:
-                        gatherings.setdefault(
-                            (entity.owner_id, entity.attack_gather_point), []
-                        ).append(entity.entity_id)
-                    entity.attack_gather_point = None
-                if entity.pursue_target:
+                if entity.formation_leg is not None and entity.order_queue:
+                    entity.formation_goal = entity.formation_leg = None
+                if (
+                    entity.pursue_target
+                    and entity.attack_gather_point is not None
+                    and not entity.order_queue
+                    and entity.formation_leg is None
+                    and key not in self.assignments
+                ):
+                    # The last queued target disappeared in this same batch.
+                    entity.attack_gather_point = positions[entity.attack_target_id]
+                    entity.attack_target_id = None
+                    entity.pursue_target = False
+                    entity.state = UnitState.MOVING
+                elif entity.pursue_target and key not in self.assignments:
+                    released.append(entity)
+                elif entity.pursue_target:
                     entity.path.clear()
                     entity.move_target = None
                     entity.state = state_for_assignment(self, entity.entity_id)
                     movement_system.reset_movement_liveness(entity)
-                entity.attack_target_id = None
-                entity.pursue_target = False
+                    entity.attack_target_id = None
+                    entity.pursue_target = False
+                else:
+                    entity.attack_target_id = None
             if entity.repair_target_id in removed_ids:
                 entity.repair_target_id = None
                 if entity.profile.movable and entity.profile.can_repair:
@@ -739,29 +802,8 @@ class Simulation:
             if entity.last_attacker_id in removed_ids:
                 entity.last_attacker_id = None
                 entity.last_attacked_tick = None
-        for (_, point), ids in gatherings.items():
-            try:
-                destinations = self._allocate_destinations(tuple(ids), point)
-            except PathfindingError as error:
-                for key in ids:
-                    self.entities[key].state = UnitState.WAITING
-                    self.entities[key].order_queue[:] = [UnitOrder(OrderKind.MOVE, point)]
-                    self.events.record(
-                        self.tick,
-                        EventType.PATHFINDING_FAILED,
-                        key,
-                        operation="attack_gather",
-                        reason=str(error),
-                    )
-                continue
-            # Keep the common approach in the FIFO just as a queued group move does.
-            # The individual stations still determine where each survivor finishes.
-            anchor = min(destinations.values(), key=lambda p: (p.distance_to(point), p.y, p.x))
-            for key in ids:
-                self.entities[key].order_queue[:] = [
-                    UnitOrder(OrderKind.MOVE, destinations[key], group_goal=anchor)
-                ]
-                self.entities[key].state = UnitState.MOVING
+        if released:
+            _native.set_attack(released, None, None, frozenset(), UnitState.IDLE)
 
     def snapshot(self) -> dict[str, object]:
         return self._domain_state() | {
@@ -849,7 +891,6 @@ class Simulation:
         origins: dict[str, Point] | None = None,
     ) -> dict[str, Point]:
         blocked = self._building_cells()
-        static_obstacles = self._terrain_obstacles | blocked
         members = [self.entities[key] for key in entity_ids]
         positions = origins if origins is not None else {e.entity_id: e.position for e in members}
         maximum_radius = max(collision_radius(entity.kind) for entity in members)
@@ -905,7 +946,8 @@ class Simulation:
                     collision_radius(self.entities[key].kind),
                     self.game_map.width,
                     self.game_map.height,
-                    static_obstacles,
+                    blocked,
+                    self._terrain_obstacles,
                 )
                 for key, point in translated.items()
             ):
@@ -915,7 +957,12 @@ class Simulation:
             len(entity_ids) == 1
             and self.game_map.is_passable(target)
             and movement_system.position_clear(
-                target, maximum_radius, self.game_map.width, self.game_map.height, static_obstacles
+                target,
+                maximum_radius,
+                self.game_map.width,
+                self.game_map.height,
+                blocked,
+                self._terrain_obstacles,
             )
         ):
             return {entity_ids[0]: target}
@@ -969,16 +1016,12 @@ class Simulation:
             # Each disk is complete within its radius. Expanding only the missing
             # annulus preserves the full-map nearest prefix and established slots.
             while True:
-                points = list(cached)
                 candidates = self._routes.gathering_candidates(
                     center, spacing, row_height, search_radius, unit_radius, reachable, blocked
                 )
-                points.extend(
-                    Point(x, y)
-                    for x, y in candidates.tolist()
-                    if previous_radius < hypot(center.x - x, center.y - y) <= search_radius
+                cached = _native.gathering_slots(
+                    cached, candidates, center, previous_radius, search_radius
                 )
-                cached = tuple(sorted(points, key=lambda p: (p.distance_to(center), p.y, p.x)))
                 if len(cached) >= count or search_radius == map_radius:
                     break
                 previous_radius = search_radius
@@ -1094,9 +1137,9 @@ class Simulation:
             )
         return self._building_cells_cache
 
-    def _update_visibility(self, sources: dict[str, FloatArray] | None = None) -> None:
+    def _update_visibility(self, masks: dict[str, list[int]] | None = None) -> None:
         for player_id, (newly_visible, newly_explored, no_longer_visible) in self.visibility.update(
-            self.entities, self.tick, sources_by_owner=sources
+            self.entities, self.tick, masks=masks
         ).items():
             if newly_visible or newly_explored or no_longer_visible:
                 self.events.record(

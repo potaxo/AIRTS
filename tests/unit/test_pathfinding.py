@@ -8,15 +8,62 @@ import numpy as np
 import pytest
 from tests.maps import placement, scenario_map
 
+from airts import _native
 from airts.contracts.spatial import Point
-from airts.navigation.collision.geometry import constrained_step
+from airts.navigation.collision.geometry import _solve_step
 from airts.navigation.pathfinding import (
     PathfindingError,
+    PathResult,
     RouteDeferred,
     RoutingService,
     passable_segment_cells,
 )
 from airts.world.map import GameMap
+
+
+def test_gathering_annulus_keeps_previous_slots_and_breaks_distance_ties_by_y_then_x() -> None:
+    center = Point(3, 3)
+    previous = (center, Point(4, 3))
+    rows = np.array([(4, 3), (5, 3), (3, 5), (3, 1), (1, 3), (5, 4)], dtype=float)
+    slots = _native.gathering_slots(previous, rows, center, 1, 2)
+    assert slots == (*previous, Point(3, 1), Point(1, 3), Point(5, 3), Point(3, 5))
+    with pytest.raises(ValueError):
+        _native.gathering_slots(previous, rows.ravel(), center, 1, 2)
+
+
+def test_route_nodes_retain_order_and_bound_the_intermediate_centers() -> None:
+    nodes = [None] * 12
+    points = [None] * 12
+    indices = np.array([0, 1, 5, 6, 10], dtype=np.int64)
+    cells, centers = _native.path_nodes(indices, 4, nodes, points, 2)
+    assert cells == ((0, 0), (1, 0), (1, 1), (2, 1), (2, 2))
+    assert centers == (Point(1.5, 0.5), Point(1.5, 1.5))
+    assert _native.path_nodes(indices, 4, nodes, points, 0) == (cells, ())
+    assert [i for i, point in enumerate(points) if point is not None] == [1, 5]
+    with pytest.raises(ValueError, match="center count"):
+        _native.path_nodes(indices, 4, nodes, points, len(indices))
+    for invalid in (-1, len(nodes)):
+        indices[-1] = invalid
+        with pytest.raises(IndexError):
+            _native.path_nodes(indices, 4, nodes, points, 0)
+
+
+def test_native_search_rejects_bad_heap_and_mismatched_buffers() -> None:
+    terrain = np.ones((2, 3))
+    blocked = np.zeros((2, 3), dtype=np.bool_)
+    costs = np.zeros(6)
+    following = np.full(6, -1, dtype=np.int64)
+    heap = np.full(6, 6, dtype=np.int64)
+    slots = np.zeros(6, dtype=np.int64)
+    with pytest.raises(ValueError, match="frontier"):
+        _native.expand_field(terrain, blocked, costs, following, heap, slots, 1, 0)
+    for starts in ((0, 6), (0, -1)):
+        with pytest.raises(ValueError, match="bounds"):
+            _native.expand_field(
+                terrain, blocked, costs, following, heap, slots, 1, starts, 0.5, np.empty(6)
+            )
+    with pytest.raises(ValueError, match="shape"):
+        _native.expand_field(terrain, blocked[:1], costs, following, heap, slots, 1, 0)
 
 
 def test_arrival_area_uses_body_clear_goals_and_bounds_its_cache(
@@ -103,7 +150,10 @@ def test_weighted_routes_match_independent_forward_search() -> None:
                 game_map.terrain_at_cell(c).movement_cost for c in segment[1:]
             )
         assert router.can_reach_any(a, (b,), frozenset()) == (end in costs)
-        assert router.clear_segment(a, b, frozenset()) == (
+        reached = router.reachable_cells(start, frozenset())
+        assert int(reached.sum()) == len(costs)
+        assert all(reached[y, x] for x, y in costs)
+        assert router.disc_segment(a, b, frozenset(), 0.0, 1.0) == (
             segment is not None
             and all(game_map.terrain_at_cell(c).movement_cost <= 1 for c in segment)
         )
@@ -132,6 +182,8 @@ def test_connectivity_tracks_obstacles_and_does_not_depend_on_cached_searches(
     assert router.can_reach_any(start, (goal, start), wall)
     assert not router.can_reach_any(start, (Point(5.5, 5.5),), wall)
     assert not router.can_reach_any(Point(5.5, 5.5), (goal,), wall)
+    with pytest.raises(ValueError, match="passable"):
+        router.reachable_cells((5, 5), wall)
     router.clear()
     assert not router.can_reach_any(start, (goal,), wall)
     assert router.field_build_count == 0
@@ -144,6 +196,11 @@ def test_connectivity_tracks_obstacles_and_does_not_depend_on_cached_searches(
         for goals in ((), (goal,), (goal, start), (Point(5.5, 5.5), Point(-1, -1))):
             expected = [router.can_reach_any(Point(x, y), goals, obstacles) for x, y in starts]
             assert router.can_reach_many(starts, goals, obstacles).tolist() == expected
+            labels = {router.connection_label(p, obstacles) for p in goals}
+            labels.discard(-1)
+            assert [
+                router.connection_label(Point(x, y), obstacles) in labels for x, y in starts
+            ] == expected
     assert router.can_reach_many(np.empty((0, 2)), (goal,), wall).size == 0
     with pytest.raises(ValueError, match="x and y"):
         router.can_reach_many(np.zeros((3, 3)), (goal,), wall)
@@ -377,6 +434,33 @@ def test_cold_repair_search_stays_directed_and_keeps_the_shared_field() -> None:
     assert router.expanded_cell_count == before
 
 
+def test_recovery_reuses_settled_paths_and_retargets_the_open_frontier() -> None:
+    rng = Random(51)
+    terrain = {
+        "rows": [
+            [rng.choice(("grass", "road", "forest", "bridge")) for _ in range(48)]
+            for _ in range(48)
+        ]
+    }
+    game_map = scenario_map(
+        "repairs", "Repairs", (48, 48), [placement("unit", "scout", 1.5, 1.5)], terrain=terrain
+    )
+    router, reference = RoutingService(game_map), RoutingService(game_map)
+    blocked = frozenset((21, y) for y in range(34))
+    requests = [
+        (Point(x + 0.5, y + 0.5), Point(32.25 + (i % 2) * 0.5, 33.5), blocked)
+        for i, (x, y) in enumerate([(2, 4), (3, 3), (47, 2), (4, 44), (42, 45), (2, 4), (32, 33)])
+    ]
+    paths = router.recovery_paths(requests)
+    for request, path in zip(requests, paths, strict=True):
+        expected = reference.shared_path(*request)
+        assert isinstance(path, PathResult) and path == expected
+        np.testing.assert_array_equal(path.prefix_costs, expected.prefix_costs)
+    assert router.expanded_cell_count <= game_map.width * game_map.height
+    assert router.cached_field_count == 0
+    assert router.field_build_count == 1
+
+
 def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
     game_map = scenario_map(
         "recovery_batch", "Recovery batch", (96, 64), [placement("unit", "scout", 1.5, 1.5)]
@@ -396,7 +480,9 @@ def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
         (start, Point(48.5, 40.5), wall),
         (Point(2.5, 60.5), Point(64.5, 12.5), empty),
     ]
-    for batch in (requests, requests[::-1]):
+    # Reuse each search lane within a batch and across batches with other
+    # endpoints and obstacle masks. An open heap must not leak into the next A*.
+    for batch in (requests * 3, requests[::-1]):
         paths = router.recovery_paths(batch)
         for request, path in zip(batch, paths, strict=True):
             try:
@@ -422,7 +508,9 @@ def test_local_building_changes_reuse_only_untouched_frontiers() -> None:
     empty: frozenset[tuple[int, int]] = frozenset()
     wall = frozenset((10, y) for y in range(12))
     router.shared_path(near, goal)
+    previous = router.obstacle_mask(empty)
     router.update_buildings(empty, wall)
+    assert not previous[1, 10] and router.obstacle_mask(wall)[1, 10]
     assert router.cached_field_count == 1
     assert router.recovery_path(near, goal, wall).waypoints == (goal,)
     with pytest.raises(PathfindingError, match="NO_PATH"):
@@ -545,12 +633,13 @@ def test_disc_shortcut_retains_a_one_cell_corridor(make_map: Callable[[int], Gam
 
 def test_clearance_solver_respects_all_planes_and_speed() -> None:
     planes = [(-1.0, 0.0, -0.2), (0.0, 1.0, 0.1), (1.0, 0.0, -0.1)]
-    step = constrained_step(Point(1, 0), 0.5, planes)
-    assert step is not None
-    assert step.x == pytest.approx(0.2) and step.y == pytest.approx(0.1)
-    assert step.distance_to(Point(0, 0)) <= 0.5
-    assert all(x * step.x + y * step.y >= bound - 1e-9 for x, y, bound in planes)
-    assert constrained_step(Point(0, 0), 0.5, [(1.0, 0.0, 1.0)]) is None
+    x, y, feasible = _solve_step(1.0, 0.0, 0.5, np.asarray(planes), len(planes))
+    assert feasible
+    assert x == pytest.approx(0.2) and y == pytest.approx(0.1)
+    assert x * x + y * y <= 0.5**2
+    assert all(a * x + b * y >= bound - 1e-9 for a, b, bound in planes)
+    _, _, feasible = _solve_step(0.0, 0.0, 0.5, np.asarray([(1.0, 0.0, 1.0)]), 1)
+    assert not feasible
 
 
 @pytest.mark.parametrize(
@@ -613,29 +702,47 @@ def test_batched_lookahead_matches_individual_checks_on_weighted_corners(
                 (
                     i
                     for i in range(min(len(path) - 1, 16), 0, -1)
-                    if router.clear_segment(start, path[i], blocked)
+                    if router.disc_segment(start, path[i], blocked, 0.0, 1.0)
                 ),
                 0,
             )
         )
-    assert router.visible_waypoints(starts, paths, blocked).tolist() == expected
-    # Independent worker slices still address the shared, variable-length waypoint array.
-    assert router.visible_waypoints(starts * 257, paths * 257, blocked).tolist() == expected * 257
-    assert router.visible_waypoints([], [], blocked).tolist() == []
+    windows = []
+    queries = []
+    for start, path in zip(starts, paths, strict=True):
+        begin = len(windows)
+        windows.extend((p.x, p.y) for p in path[1:17])
+        queries.append([start.x, start.y, 0, begin, len(windows), path[-1].x, path[-1].y])
+    points = np.asarray(windows)
+    for repeat in (1, 257):
+        rows = np.asarray(queries * repeat)
+        assert router.visible_waypoint_rows(rows, points, blocked).tolist() == expected * repeat
+    assert not router.visible_waypoint_rows(np.empty((0, 7)), points, blocked).size
 
 
-def test_packed_lookahead_separates_only_routes_needing_endpoint_exemptions(
-    make_map: Callable[[int], GameMap],
-) -> None:
-    router = RoutingService(make_map(1))
-    blocked = frozenset({(5, 5)})
-    points = np.asarray([[1.5, 0.5], [2.5, 0.5]])
+def test_packed_lookahead_exempts_only_each_rows_building_endpoints() -> None:
+    game_map = scenario_map(
+        "embedded",
+        "Embedded",
+        (20, 20),
+        [placement("seed", "scout", 1.5, 1.5)],
+        terrain={"default": "grass", "rectangles": [[6, 1, 1, 1, "water"]]},
+    )
+    router = RoutingService(game_map)
+    blocked = frozenset({(2, 1), (4, 1)})
+    original = router.obstacle_mask(blocked).copy()
+    points = np.asarray([[4.5, 1.5], [5.5, 1.5], [6.5, 1.5]])
     rows = np.asarray(
         [
-            [0.5, 0.5, 0, 0, 2, 2.5, 0.5],
-            [5.5, 5.5, 0, 0, 1, 1.5, 0.5],
-            [0.5, 0.5, 0, 0, 1, 5.5, 5.5],
+            [2.5, 1.5, 0.25, 0, 1, 4.5, 1.5],
+            [1.5, 1.5, 0, 0, 1, 4.5, 1.5],
+            [4.5, 1.5, 0, 1, 2, 5.5, 1.5],
+            [3.5, 1.5, 0, 1, 2, 5.5, 1.5],
+            [5.5, 1.5, 0, 2, 3, 6.5, 1.5],
         ]
-        * 350
+        * 701
     )
-    assert router.visible_waypoint_rows(rows, points, blocked).tolist() == [2, -1, -1] * 350
+    assert router.visible_waypoint_rows(rows, points, blocked).tolist() == [1, 0, 1, 0, 0] * 701
+    np.testing.assert_array_equal(router.obstacle_mask(blocked), original)
+    with pytest.raises(ValueError, match="window"):
+        router.visible_waypoint_rows(rows, points[:1], blocked)

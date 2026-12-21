@@ -14,6 +14,7 @@ from airts.contracts.automations import (
 )
 from airts.contracts.commands import (
     CreateConstructionCommand,
+    CreateProductionBatchCommand,
     CreateProductionCommand,
     MoveCommand,
     SetAIIncomeMultiplierCommand,
@@ -103,6 +104,80 @@ def developed_base(*, battle: bool = False) -> Simulation:
     return simulation
 
 
+def test_roster_tracks_replacement_reclassification_and_equal_size_edits() -> None:
+    simulation = developed_base()
+    opponent_ai._DecisionWorld(simulation)
+    entities = simulation.entities
+    worker = entities.pop("worker_1")
+    entities["a"] = replace(worker, entity_id="a", owner_id="player")
+    entities["worker_2"] = replace(entities["worker_2"], health=1)
+    entities["worker_3"].kind = EntityKind.SCOUT
+    entities["worker_4"].owner_id = "player"
+    world = opponent_ai._DecisionWorld(simulation)
+    ordered = [entities[key] for key in sorted(entities)]
+    assert list(world.owned) == list(dict.fromkeys(unit.owner_id for unit in ordered))
+    for owner, members in world.owned.items():
+        expected = [unit for unit in ordered if unit.owner_id == owner]
+        assert members == expected
+        assert list(world.kinds[owner]) == list(dict.fromkeys(unit.kind for unit in expected))
+        for kind, group in world.kinds[owner].items():
+            assert group == [unit for unit in expected if unit.kind == kind]
+
+
+def test_enemy_snapshot_tracks_building_centers_completion_and_replacement() -> None:
+    simulation = developed_base(battle=True)
+    home = Point(154, 120)
+
+    def decide() -> opponent_ai._Decision:
+        return opponent_ai._Decision(
+            simulation,
+            "ai",
+            simulation.opponents["ai"],
+            opponent_ai._DecisionWorld(simulation),
+            home,
+            home,
+        )
+
+    factory = simulation.entities["human_factory"]
+    tank = simulation.entities["enemy_0"]
+    tank.construction_progress = 0.5
+    first = decide()
+    assert first.nearest_enemy(factory.selection_position) is factory
+    assert first.sensors.buildings == [factory]
+    assert first.nearest_enemy(tank.position) is tank
+    assert not first.threats(tank.position, 0)
+    replacement = replace(tank, position=Point(80.5, 90.5), construction_progress=None)
+    simulation.entities[tank.entity_id] = replacement
+    second = decide()
+    assert second.nearest_enemy(replacement.position) is replacement
+    assert second.threats(replacement.position, 0) == [replacement]
+    assert not second.threats(tank.position, 0)
+
+
+def test_bridge_support_follows_a_changed_home_with_unchanged_assets() -> None:
+    simulation = developed_base()
+    site = simulation.entities["extractor"].selection_position
+    x, y = simulation.game_map.cell_for(site)
+    rows = list(simulation.game_map.terrain)
+    rows[y] = (*rows[y][:x], Terrain.BRIDGE, *rows[y][x + 1 :])
+    simulation.game_map = replace(simulation.game_map, terrain=tuple(rows))
+
+    def gaps(home: Point) -> list[Point]:
+        decision = opponent_ai._Decision(
+            simulation,
+            "ai",
+            simulation.opponents["ai"],
+            opponent_ai._DecisionWorld(simulation),
+            home,
+            home,
+        )
+        return opponent_ai._coverage_gaps(decision, [], EntityKind.TURRET)
+
+    north, south = Point(site.x, site.y - 12), Point(site.x, site.y + 12)
+    assert north in gaps(north)
+    assert south in gaps(south)
+
+
 def test_decision_queries_refresh_after_construction_override_and_production() -> None:
     simulation = developed_base()
     home = Point(154, 120)
@@ -116,7 +191,8 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     )
     pending = opponent_ai._pending_construction(decision)
     assert not pending
-    before = opponent_ai._economy_forecast(decision)
+    before = opponent_ai._production_forecast(decision).capacity
+    cash = opponent_ai._available_cash(decision)
     builders = list(decision.builders)
     site = opponent_ai._construction_site(
         decision, EntityKind.TURRET, Point(148, 140), builders, pending
@@ -129,6 +205,9 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     assert result is not None and result.accepted
     pending = opponent_ai._pending_construction(decision)
     assert len(pending) == 1 and pending[0].position == point
+    assert (
+        opponent_ai._available_cash(decision) == cash - EntityKind.TURRET.profile.construction_cost
+    )
     other = opponent_ai._construction_site(
         decision, EntityKind.TURRET, Point(148, 140), builders, pending
     )
@@ -136,11 +215,16 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     result = decision.submit(MoveCommand((builder.entity_id,), Point(140.5, 145.5), "ai"))
     assert result is not None and result.accepted
     assert not opponent_ai._pending_construction(decision)
+    assert opponent_ai._available_cash(decision) == cash
     result = decision.submit(
         CreateProductionCommand("factory_0", EntityKind.HEAVY_TANK, target_count=1, owner_id="ai")
     )
     assert result is not None and result.accepted
-    assert opponent_ai._economy_forecast(decision) != before
+    assert opponent_ai._production_forecast(decision).capacity != before
+    assert (
+        opponent_ai._available_cash(decision)
+        == cash - EntityKind.HEAVY_TANK.profile.production_cost
+    )
 
 
 def test_rich_ai_caps_funded_batches_and_keeps_unfinished_factory_jobs(
@@ -165,7 +249,7 @@ def test_rich_ai_caps_funded_batches_and_keeps_unfinished_factory_jobs(
     assert not batch.parameters.continuous
     assert batch.parameters.target_count == opponent_ai.MAX_PRODUCTION_BATCH
     assert (
-        opponent_ai._production_demand(decision)[1]
+        opponent_ai._production_forecast(decision).committed
         == batch.parameters.target_count * kind.profile.production_cost
     )
     assert opponent_ai._available_cash(decision) < cash
@@ -177,6 +261,32 @@ def test_rich_ai_caps_funded_batches_and_keeps_unfinished_factory_jobs(
     assert simulation.production_queue("factory_0") == (batch,)
 
 
+def test_forecast_counts_only_remaining_batches_and_prices_paid_work_once() -> None:
+    world = developed_base()
+    light, heavy = EntityKind.LIGHT_TANK, EntityKind.HEAVY_TANK
+    assert world.execute(
+        CreateProductionBatchCommand(
+            "factory_0", ((light, 3), (heavy, 2), (light, 1)), owner_id="ai"
+        )
+    ).accepted
+    order = world.production_queue("factory_0")[0].parameters
+    assert isinstance(order, ProductionParameters)
+    order.sequence_produced = order.produced_count = 1
+    order.cost_paid = True
+    home = Point(154, 120)
+    decision = opponent_ai._Decision(
+        world, "ai", world.opponents["ai"], opponent_ai._DecisionWorld(world), home, home
+    )
+    forecast = opponent_ai._production_forecast(decision)
+    assert forecast.counts[light] == 3 and forecast.counts[heavy] == 2
+    assert forecast.committed == 2 * (light.profile.production_cost + heavy.profile.production_cost)
+    mixed = (3 * light.profile.production_cost + 2 * heavy.profile.production_cost) / (
+        3 * light.profile.production_ticks + 2 * heavy.profile.production_ticks
+    )
+    idle = light.profile.production_cost / light.profile.production_ticks
+    assert forecast.capacity == pytest.approx((mixed + 3 * idle) * world.TICKS_PER_SECOND)
+
+
 def test_economic_production_uses_kind_counts_without_constructing_tactical_sensors() -> None:
     simulation = developed_base()
     assert simulation.execute(
@@ -186,14 +296,13 @@ def test_economic_production_uses_kind_counts_without_constructing_tactical_sens
     decision = opponent_ai._Decision(
         simulation, "ai", simulation.opponents["ai"], world, Point(154, 120), Point(154, 120)
     )
-    counts, committed = opponent_ai._production_demand(decision)
-    income, capacity = opponent_ai._economy_forecast(decision)
-    assert counts[EntityKind.LIGHT_TANK] == 2
-    assert committed > 0 and income > 0 and capacity > 0
+    forecast = opponent_ai._production_forecast(decision)
+    assert forecast.counts[EntityKind.LIGHT_TANK] == 2
+    assert forecast.committed > 0 and forecast.income > 0 and forecast.capacity > 0
     assert opponent_ai._available_cash(decision) < simulation.resources["ai"]
     assert not world._enemies
-    assert not world._armed_indexes
-    assert opponent_ai._production_demand(decision)[0][EntityKind.BUILDER] >= len(decision.builders)
+    assert not world._views
+    assert forecast.counts[EntityKind.BUILDER] >= len(decision.builders)
 
 
 @pytest.mark.parametrize("near,complete", ((False, True), (True, False), (True, True)))
@@ -222,7 +331,8 @@ def test_economic_threat_alarm_matches_tactical_ranking_without_selecting_a_targ
     )
     alarm = opponent_ai._base_threatened(decision)
     assert alarm == (near and complete)
-    assert not world._enemies
+    assert decision.simulation._opponent_candidate_count == 0
+    assert decision.simulation._opponent_forecast_count == 0
     assert alarm == (opponent_ai._base_threat(decision) is not None)
 
 

@@ -32,7 +32,7 @@ def activate(
     if assign_entities and not suspend:
         construction_membership.cancel_queued_construction(simulation, entity_ids)
     simulation.automations[automation.automation_id] = automation
-    simulation._rebuild_live_automations((*simulation._live_automation_candidates, automation))
+    simulation._update_live_automation(automation)
     simulation._next_automation_number += 1
     simulation.events.record(
         simulation.tick,

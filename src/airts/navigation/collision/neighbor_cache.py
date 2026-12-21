@@ -5,14 +5,12 @@ from typing import NamedTuple
 
 import numpy as np
 
-import airts._native as _native
 from airts.navigation.collision._compile import compile_collision, inline_collision
 from airts.world._numeric import (
     DENSE_QUERY_MIN_ROWS,
     BoolArray,
     FloatArray,
     IntArray,
-    run_numeric_chunks,
 )
 
 _CACHED_NEIGHBORS_PER_BODY = 32
@@ -155,37 +153,14 @@ class ContactNeighborWorkspace:
             )
             self.directions = _identity_directions(self.capacity)
         spatial = index_contacts(positions, radii, speeds, obstacles, self.directions[:count])
-        cache = ContactNeighborRows(
+        # The parallel screen fills these buffers after motion preparation.
+        return ContactNeighborRows(
             spatial,
             self.ranges[:count],
             self.counts[:count],
             self.ids[:count],
             self.geometry[:count],
         )
-
-        def fill(part: int, start: int, stop: int) -> None:
-            _native.contacts(
-                start,
-                stop,
-                positions,
-                radii,
-                speeds,
-                spatial.maximum_step,
-                spatial.maximum_radius,
-                spatial.bucket_size,
-                spatial.columns,
-                spatial.rows,
-                spatial.heads,
-                spatial.links,
-                spatial.identity_directions,
-                cache.ranges,
-                cache.counts,
-                cache.ids,
-                cache.geometry,
-            )
-
-        run_numeric_chunks(count, fill)
-        return cache
 
 
 def uncached_contacts(

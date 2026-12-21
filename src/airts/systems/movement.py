@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from math import floor, hypot
-from operator import attrgetter
 from struct import Struct
 from typing import TYPE_CHECKING
 
@@ -20,7 +18,7 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import HalfPlane, Point, PolylineTarget
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.collision.neighbor_cache import ContactNeighborWorkspace
-from airts.navigation.collision.solver import advance_positions
+from airts.navigation.collision.solver import ContactScratch, advance_positions
 from airts.navigation.pathfinding import (
     LOOKAHEAD_WAYPOINT_LIMIT,
     PathfindingError,
@@ -32,7 +30,7 @@ from airts.systems import formations
 from airts.systems.assignment_state import state_for_assignment
 from airts.world._numeric import BoolArray, FloatArray, IntArray, compile_numeric, point_coordinates
 from airts.world.entities import Entity, OrderKind, UnitState
-from airts.world.map import Cell, footprint_cells
+from airts.world.map import Cell
 from airts.world.units.catalog import EntityKind
 
 if TYPE_CHECKING:
@@ -84,21 +82,17 @@ class MovementWorkspace:
         self.floats: dict[str, FloatArray] = {}
         self.booleans: dict[str, BoolArray] = {}
         self.integers: dict[str, IntArray] = {}
-        self.keys = sorted(key for key, entity in entities.items() if entity.is_movable)
-        self.movable = frozenset(self.keys)
+        self.bodies: list[Entity] = []
         self.contact_neighbors = ContactNeighborWorkspace()
-        kinds = [kind for kind in EntityKind if kind.profile.movable]
-        self.profile_indices = {kind: i for i, kind in enumerate(kinds)}
-        self.profiles = np.asarray(
-            [
-                (kind.profile.collision_radius, kind.movement_speed, kind.profile.mass)
-                for kind in kinds
-            ]
-        )
-        self.profile_keys: tuple[EntityKind, ...] = ()
+        self.contact_scratch = ContactScratch()
+        self.profiles = {
+            kind: (kind.profile.collision_radius, kind.movement_speed, kind.profile.mass)
+            for kind in EntityKind
+            if kind.profile.movable
+        }
         self.records = np.empty((0, _MOVEMENT_RECORD_WIDTH), dtype=np.float64)
         self.tick: int | None = None
-        self.ensure(len(self.keys))
+        self.ensure(len(entities))
         empty = np.empty((0, 2), dtype=np.float64)
         empty_flags = np.empty(0, dtype=np.bool_)
         _prepare_motion(
@@ -134,7 +128,6 @@ class MovementWorkspace:
         self.records = np.empty((self.capacity, _MOVEMENT_RECORD_WIDTH), dtype=np.float64)
         self.lookahead = np.empty((self.capacity, 7), dtype=np.float64)
         self.waypoints = np.empty((self.capacity * LOOKAHEAD_WAYPOINT_LIMIT, 2), dtype=np.float64)
-        self.profile_keys = ()
         self.floats = {
             key: np.empty(
                 (self.capacity, 2)
@@ -148,11 +141,9 @@ class MovementWorkspace:
                 "goals",
                 "radii",
                 "speeds",
-                "base_speeds",
                 "masses",
                 "recovery_targets",
                 "tolerances",
-                "fronts",
             )
         }
         self.booleans = {
@@ -174,22 +165,29 @@ class MovementWorkspace:
                 "feedback",
                 "feedback_indices",
                 "contact_cohorts",
-                "priority",
+                "order",
             )
         }
         self.integers["work"] = np.empty(4, dtype=np.int64)
 
-    def refresh_profiles(self, entities: list[Entity], tick_seconds: float) -> None:
-        """Immutable profiles are derived once per membership/kind change, not per tick."""
-        kinds = tuple(map(attrgetter("kind"), entities))
-        if kinds == self.profile_keys:
-            return
-        self.profile_keys = kinds
-        indices = np.fromiter(map(self.profile_indices.__getitem__, kinds), np.intp, len(kinds))
-        profiles = self.profiles[indices]
-        self.floats["radii"][: len(kinds)] = profiles[:, 0]
-        self.floats["base_speeds"][: len(kinds)] = profiles[:, 1] * tick_seconds
-        self.floats["masses"][: len(kinds)] = profiles[:, 2]
+    def mobile_rows(
+        self, ordered: list[Entity], tick_seconds: float
+    ) -> tuple[list[Entity], list[Entity]]:
+        """Collect members, physical limits and formation candidates in one pass."""
+        n = len(ordered)
+        if not n:
+            self.bodies = []
+            return self.bodies, []
+        self.ensure(n)
+        self.bodies, candidates = _native.mobile_rows(
+            ordered,
+            self.profiles,
+            tick_seconds,
+            self.floats["radii"][:n],
+            self.floats["speeds"][:n],
+            self.floats["masses"][:n],
+        )
+        return self.bodies, candidates
 
 
 @compile_numeric
@@ -215,15 +213,15 @@ def _prepare_motion(
         routed[i] = bool(records[i, 6])
         stalled[i] = bool(records[i, 7])
         if records[i, 9]:
-            targets[i] = records[i, 10:12]
-            recovery_targets[i] = records[i, 12:14]
+            targets[i, 0], targets[i, 1] = records[i, 10], records[i, 11]
+            recovery_targets[i, 0], recovery_targets[i, 1] = records[i, 12], records[i, 13]
             moving[i] = bool(records[i, 16])
             recovering[i] = bool(records[i, 17])
             released[i] = bool(records[i, 18])
             tolerances[i] = records[i, 19]
         else:
-            targets[i] = records[i, 2:4]
-            recovery_targets[i] = records[i, 2:4]
+            targets[i, 0] = recovery_targets[i, 0] = records[i, 2]
+            targets[i, 1] = recovery_targets[i, 1] = records[i, 3]
             moving[i] = routed[i]
             recovering[i] = released[i] = False
             tolerances[i] = HOLD_TOLERANCE
@@ -302,8 +300,8 @@ def observed_velocity(simulation: Simulation, entity: Entity) -> tuple[float, fl
     workspace = simulation._movement_workspace
     if workspace.tick != simulation.tick:
         return 0.0, 0.0
-    index = bisect_left(workspace.keys, entity.entity_id)
-    if index == len(workspace.keys) or workspace.keys[index] != entity.entity_id:
+    index = entity._motion_index
+    if not 0 <= index < len(workspace.bodies) or workspace.bodies[index] is not entity:
         return 0.0, 0.0
     original = workspace.floats["positions"]
     return (
@@ -327,7 +325,7 @@ def start_path(
     state: UnitState,
 ) -> None:
     reset_movement_liveness(entity)
-    entity.path = list(path.waypoints)
+    entity.path[:] = path.waypoints
     entity.move_target = target if entity.path else None
     entity.path_cost = path.cost
     entity.state = state if entity.path else state_for_assignment(simulation, entity.entity_id)
@@ -350,44 +348,24 @@ def start_path(
 
 
 def position_clear(
-    point: Point, radius: float, width: int, height: int, blocked: frozenset[Cell]
+    point: Point,
+    radius: float,
+    width: int,
+    height: int,
+    blocked: frozenset[Cell],
+    terrain: frozenset[Cell] = frozenset(),
 ) -> bool:
     if not radius <= point.x <= width - radius or not radius <= point.y <= height - radius:
         return False
     for y in range(floor(point.y - radius), floor(point.y + radius) + 1):
         for x in range(floor(point.x - radius), floor(point.x + radius) + 1):
-            if (x, y) in blocked:
+            cell = x, y
+            if cell in blocked or cell in terrain:
                 dx = max(x - point.x, 0.0, point.x - x - 1)
                 dy = max(y - point.y, 0.0, point.y - y - 1)
                 if dx * dx + dy * dy < radius * radius - 1e-12:
                     return False
     return True
-
-
-def skip_crowded_waypoints(
-    simulation: Simulation, entity: Entity, obstacles: frozenset[Cell] | None = None
-) -> None:
-    """Look ahead on a visible, equally cheap stretch of the existing route."""
-    if len(entity.path) < 2:
-        return
-    blocked = _route_obstacles(
-        simulation, entity, simulation._building_cells() if obstacles is None else obstacles
-    )
-    index = int(
-        simulation._routes.visible_waypoints(
-            [entity.position],
-            [entity.path],
-            blocked,
-            [
-                collision_radius(entity.kind)
-                if entity.entity_id in simulation._movement_blocked
-                or entity.no_progress_ticks >= simulation.NO_PROGRESS_YIELD_TICKS
-                else 0.0
-            ],
-        )[0]
-    )
-    if index:
-        del entity.path[:index]
 
 
 def _route_obstacles(
@@ -513,29 +491,19 @@ def _advance_waypoints(
     visible = simulation._routes.visible_waypoint_rows(
         queries[: len(eligible)], points[:used], obstacles
     )
-    for entity, index in zip(eligible, visible.tolist(), strict=True):
-        if index < 0:
-            skip_crowded_waypoints(simulation, entity, obstacles)
-        elif index:
-            del entity.path[:index]
+    _native.trim_waypoints(eligible, visible)
 
 
 def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
     workspace = simulation._movement_workspace
-    profiles = workspace.profile_indices
-    entities = [entity for entity in ordered if entity.kind in profiles]
-    keys = list(map(attrgetter("entity_id"), entities))
-    if keys != workspace.keys:
-        workspace.keys = keys
-        workspace.movable = frozenset(keys)
-    if not keys:
+    entities, candidates = workspace.mobile_rows(ordered, simulation.TICK_SECONDS)
+    if not entities:
         return
     obstacles = simulation._building_cells()
     returning = [
         (entity, target)
-        for entity in entities
-        if entity.formation_goal is not None
-        and (target := formations.return_target(entity)) is not None
+        for entity in candidates
+        if (target := formations.return_target(entity)) is not None
     ]
     if returning:
         offset = simulation.tick % len(returning)
@@ -565,10 +533,8 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
                 entity.state = UnitState.WAITING
                 continue
             start_path(simulation, entity, target, route, "formation_return", UnitState.MOVING)
-    count = len(keys)
-    workspace.ensure(count)
+    count = len(entities)
     yield_ticks = simulation.NO_PROGRESS_YIELD_TICKS
-    workspace.refresh_profiles(entities, simulation.TICK_SECONDS)
     _advance_waypoints(simulation, entities, obstacles)
     data = workspace.records[:count]
     pack_motion, pack_return = _MOTION_ROW.pack_into, _RETURN_ROW.pack_into
@@ -586,7 +552,7 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
             entity.progress_target = entity.progress_distance = None
             entity.no_progress_ticks = 0
         else:
-            _finish_path(simulation, entity)
+            finish_path(simulation, entity)
 
     def pack_hold(index: int, entity: Entity) -> Point | None:
         point = entity.position
@@ -699,7 +665,6 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         booleans["stalled"],
     )
     radii, speeds = floats["radii"], floats["speeds"]
-    speeds[:] = floats["base_speeds"]
     # Sample original centers in one batch; the solver shares this cap for all motion.
     speeds /= simulation._routes.movement_costs_at(positions)
     contact_cohorts = integers["contact_cohorts"]
@@ -708,12 +673,10 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         formations.coordinate(simulation, entities, target_data, speeds, contact_cohorts)
     masses = floats["masses"]
     moving, stationary = booleans["moving"], booleans["stationary"]
-    fronts, priority = floats["fronts"], integers["priority"]
+    order = integers["order"]
     axis, attempts = _native.movement_order(
-        positions, target_data, goals, booleans["routed"], simulation.tick % 2, fronts, priority
+        positions, target_data, goals, booleans["routed"], simulation.tick % 2, order
     )
-    # Stable lexsort retains the existing ID order on exact ties.
-    order = np.asarray(np.lexsort((fronts, priority)), dtype=np.int64)
     simulation._movement_step_attempt_count += attempts
     work = workspace.integers["work"]
     work.fill(0)
@@ -743,13 +706,13 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         recovery_status=recovery_status,
         contact_cohorts=contact_cohorts,
         neighbor_rows=neighbor_rows,
+        workspace=workspace.contact_scratch,
     )
     simulation._collision_pair_check_count += checks
     simulation._contact_candidate_count += int(work[0])
     simulation._contact_component_count += int(work[1])
     simulation._contact_coordination_work += int(work[2])
     simulation._contact_blocked_component_count += int(work[3])
-    movable = workspace.movable
     feedback = integers["feedback"]
     feedback_indices = integers["feedback_indices"]
     submissions = _movement_feedback(
@@ -764,11 +727,6 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         simulation.MIN_PROGRESS_DISTANCE,
     )
     repairs: list[Entity] = []
-
-    def move_cell(entity: Entity, candidate: Point) -> None:
-        simulation.occupancy.move(
-            entity.entity_id, footprint_cells(entity.kind, candidate), movable
-        )
 
     def apply_effects(entity: Entity, mask: int) -> None:
         key = entity.entity_id
@@ -827,7 +785,7 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
             if simulation._routes.claim_combat_route():
                 repairs.append(entity)
         if not entity.path:
-            _finish_path(simulation, entity)
+            finish_path(simulation, entity)
 
     effects = _AT_WAYPOINT | _HAS_RECOVERY | _RECOVERY_FINISHED | _RECOVERY_BLOCKED
     _native.submit(
@@ -835,8 +793,8 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
         updated,
         feedback_indices[:submissions],
         feedback[:submissions],
-        Point,
-        move_cell,
+        simulation.occupancy,
+        simulation.entities,
         apply_effects,
         CONTACT_WAIT_TICKS,
         yield_ticks,
@@ -848,7 +806,7 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
     workspace.tick = simulation.tick
 
 
-def _finish_path(simulation: Simulation, entity: Entity) -> None:
+def finish_path(simulation: Simulation, entity: Entity) -> None:
     if entity.path:
         return
     entity.move_target = None
@@ -883,7 +841,7 @@ def _recover_paths(
             continue
         entity.path = _endpoint_waypoints(simulation, entity, target, route, blocked)
         if not entity.path:
-            _finish_path(simulation, entity)
+            finish_path(simulation, entity)
             continue
         next_waypoint = entity.path[0]
         if next_waypoint != entity.progress_target:
@@ -995,6 +953,29 @@ def validate_patrol_paths(
             raise PathfindingError(f"NO_PATH_TO_PATROL_AREA:{index}")
 
 
+def _patrol_lane(
+    start: Point, parameters: PatrolParameters, index: int, area: PatrolArrival
+) -> tuple[Point, HalfPlane | None]:
+    """Extend the traveler's current lane through the turn, inside the arrival disk."""
+    anchor, previous = parameters.waypoints[index], parameters.waypoints[index - 1]
+    limit = area.radius * 0.70
+    if isinstance(area.approach, HalfPlane):
+        # Mirror the incoming lane on a shuttle. Wider lanes also turn farther out.
+        normal = area.approach.normal
+        dx, dy = normal.y, -normal.x
+        offset = abs((start.x - anchor.x) * normal.x + (start.y - anchor.y) * normal.y)
+        lane = min(limit, max(0.85, limit * 0.52, offset))
+        end = Point(anchor.x + (dx + normal.x) * lane, anchor.y + (dy + normal.y) * lane)
+        return end, HalfPlane(end, normal)
+    opposite = parameters.waypoints[index - 2]
+    sx, sy = (1 if anchor.x > opposite.x else -1), (1 if anchor.y > opposite.y else -1)
+    offset = (start.y - anchor.y) * sy if previous.y == anchor.y else (start.x - anchor.x) * sx
+    half = min(abs(anchor.x - opposite.x), abs(anchor.y - opposite.y)) * 0.5
+    # Compensate for turning slightly before the apex. Keep inner lanes distinct.
+    lane = min(limit, max(0.52 * limit, limit - half * 0.45, offset + 0.7))
+    return Point(anchor.x + sx * lane, anchor.y + sy * lane), None
+
+
 def patrol_leg_path(
     simulation: Simulation,
     entity: Entity,
@@ -1003,11 +984,25 @@ def patrol_leg_path(
     area: PatrolArrival,
     radius: float,
     blocked: frozenset[Cell],
+    *,
+    lanes: bool,
 ) -> tuple[Point, PathResult]:
     """Prefer the directional approach, using the whole disk if terrain closes that side."""
     routes = simulation._routes
     anchor = parameters.waypoints[index]
     start = entity.position
+    if lanes and area.approach is not None:
+        end, lane = _patrol_lane(start, parameters, index, area)
+        if (
+            lane is not None
+            and start.distance_to(parameters.waypoints[index - 1]) <= 2 * area.radius
+        ):
+            via = _patrol_lane_path(simulation, start, end, lane, radius, blocked)
+            if via is not None:
+                return end, via
+        direct = routes.segment_path(start, end, blocked, radius=radius)
+        if direct is not None:
+            return end, direct
     goals = routes.arrival_goals(anchor, area.radius, radius, blocked, approach=area.approach)
     if goals:
         target = min(goals, key=start.distance_to)

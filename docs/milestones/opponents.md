@@ -43,14 +43,39 @@ income settings. Honor manual pauses. Refresh decisions after changes to units, 
   impossible or the enemy can only be cleaned up.
 - At 300 field troops organize five armies. Keep cohorts together and dissolve the grouping
   below 200. Committed forces of at least 200 can rebuild it after load. Use two assault armies,
-  an economic flank and two support armies. Support advances between rescues.
-- Prefer reachable infrastructure. Split across enemy regions and combine attacks on compact
-  bases. Keep matching pursuit orders. Rotate strategic reassessment after five seconds and
+  an economic flank and two support armies. Support advances between rescues. Favor heavy
+  tanks when seeding the first assault from equal-sized cohorts. Give scouts up to 14 cells
+  of preference for the economic flank when seeding it or assigning new cohorts. Keep
+  existing membership stable. These preferences do not impose formation slots.
+- Prefer reachable infrastructure. Divide target scores by one plus the number of other
+  armies already committed there. Split across worthwhile targets even in compact bases.
+  Armies may combine against the only viable objective. Keep matching pursuit orders. Rotate strategic reassessment after five seconds and
   evaluate up to two armies per tactical turn, prioritizing damage and overdue updates.
-  Break local pursuit beyond twelve cells from contact. Resume regional objectives afterward.
+  Send one free nearby cohort per local interception target, favoring recent attackers.
+  Rank available interceptors within 18 cells by distance adjusted for composition.
+  Average a three-cell discount per heavy tank and an eight-cell penalty per artillery unit.
+  With a nearby cohort already engaged and two commands available, an interceptor with
+  at least half scouts can flank a second enemy 8–18 cells away. Choose a clear waypoint
+  on the opposite side from the first cohort and queue the attack. Count that queued
+  target as covered during approach. Keep other cohorts on their strategic mission.
+  Break local pursuit beyond twelve cells from first contact. Break earlier when the
+  target moves over six cells, is over four cells farther from the cohort than its
+  original position and is beyond both sampled weapon ranges by over two cells.
+  Exclude escaped contacts from new interceptions for that decision. Resume regional
+  objectives when available. This allocation applies to field
+  interceptions. Base rescues can still commit enough cohorts to cover the threat. Opportunistic
+  fire and nearby support have separate rules.
   Respect active retreats and finish surviving enemies after production falls.
 - Estimate nearby connected strength using health, range, cadence, damage and approach time.
-  Exclude unfinished turrets. Regroup locally against overwhelming odds. Repair severe wounds
+  For local field encounters, count non-retreating cohorts whose centers are within mean
+  weapon range plus three seconds of movement of the nearest contact. Use the terrain
+  component of the closest qualifying cohort representative and exclude disconnected
+  reinforcements. This estimates arrival without issuing movement orders or searching paths.
+  Exclude unfinished turrets. Regroup locally against overwhelming odds. For two to four
+  close cohorts withdrawing to a distant rally with two orders available, send vulnerable
+  units first. An armored screen of at least six with every member at half health or above
+  can withdraw to a clear point about six cells toward the enemy from rally, firing on
+  the move without chasing. Otherwise withdraw together. Repair severe wounds
   when safe. Defend near threatened assets and turret support. Commit reserves first, then the
   nearest sufficient cohorts. A raid should leave unrelated fronts active where possible.
 
@@ -80,6 +105,8 @@ income settings. Honor manual pauses. Refresh decisions after changes to units, 
 Owners make tactical decisions every ten ticks with staggered slots; ordinary low-budget macro
 work remains every twenty. Rich owners additionally rotate through background macro service.
 With at least 4,096 entities that extra service runs every other tick, outside tactical turns.
+Background pursuit searches also use the gaps between tactical slots. The
+[movement contract](movement.md) covers route rotation and priority for fresh player orders.
 A service offers one production command
 and one growth command; a successful growth search using at most sixteen detailed candidates can
 use a second spare growth opportunity. All owners together attempt at most three commands per
@@ -104,7 +131,9 @@ Design references include [BananaBrain](https://davechurchill.ca/starcraft/aiide
 [Stardust](https://github.com/bmnielsen/Stardust/blob/main/src/General/Squads/AttackBaseSquad.cpp),
 [OpenRA](https://github.com/OpenRA/OpenRA/blob/bleed/OpenRA.Mods.Common/Traits/BotModules/SquadManagerBotModule.cs)
 and [Sharpy](https://github.com/DrInfy/sharpy-sc2/blob/master/sharpy/plans/acts/expand.py).
-The game uses its own bounded rules and has no bot runtime dependency.
+Stardust separates local combat from the base objective and considers nearby reinforcements.
+AIRTS uses its own bounded rules for local support, pursuit and target allocation. There is
+no bot runtime dependency.
 
 ## Verification owners
 

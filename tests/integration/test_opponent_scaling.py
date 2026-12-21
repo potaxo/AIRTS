@@ -15,6 +15,7 @@ from tests.integration.scenarios import save_document
 from airts.adapters.persistence import load_simulation_data
 from airts.contracts.automations import AutomationStatus, ProductionParameters
 from airts.contracts.commands import (
+    AttackCommand,
     CreateConstructionCommand,
     CreateProductionCommand,
     PauseAutomationCommand,
@@ -72,6 +73,117 @@ def test_established_empire_keeps_investing_without_a_fixed_size_ceiling(
         assert workers > 32
     else:
         assert batch_sources
+
+
+def test_ai_can_split_fire_without_losing_its_pursuit_order() -> None:
+    world = opponent_scenario(
+        ((EntityKind.LIGHT_TANK, 20.5, 20.5), (EntityKind.LIGHT_TANK, 20.5, 21.5)),
+        ((EntityKind.BUILDER, 24.5, 20.5), (EntityKind.BUILDER, 25.5, 20.5)),
+    )
+    world.entities["enemy_0000"].health = 12
+    units = ("army_0000", "army_0001")
+    assert world.execute(AttackCommand(units, "enemy_0000", "ai")).accepted
+    world.advance()
+    assert {p.target_entity_id for p in world.projectiles.values()} == {"enemy_0000", "enemy_0001"}
+    assert all(world.entities[key].attack_target_id == "enemy_0000" for key in units)
+    assert all(world.entities[key].pursue_target for key in units)
+
+
+def _two_cohorts(
+    wing: EntityKind, enemies: tuple[tuple[EntityKind, float, float], ...]
+) -> Simulation:
+    world = opponent_scenario(
+        tuple((EntityKind.HEAVY_TANK, 30.5 + i % 2, 34.5 + i // 2) for i in range(6))
+        + tuple((wing, 33.5 + i % 2, 30.5 + i // 2) for i in range(6)),
+        enemies,
+    )
+    world.opponents["ai"].squads = [
+        Squad(
+            [f"army_{i:04d}" for i in range(start, start + 6)],
+            phase=SquadPhase.ADVANCING,
+            target_id="player_factory",
+        )
+        for start in (0, 6)
+    ]
+    return world
+
+
+def test_scouts_flank_a_second_contact_and_keep_the_follow_up_after_reload() -> None:
+    world = _two_cohorts(
+        EntityKind.SCOUT, ((EntityKind.LIGHT_TANK, 23.5, 35.5), (EntityKind.LIGHT_TANK, 22.5, 31.5))
+    )
+    world.advance(9)
+    front, wing = world.opponents["ai"].squads
+    assert world.execute(AttackCommand(tuple(front.entity_ids), "enemy_0000", "ai")).accepted
+    front.phase = SquadPhase.ATTACKING
+    front.destination = world.entities["enemy_0000"].position
+    world.advance()
+    assert world._opponent_command_count <= opponent_ai.MAX_ORDERS
+    assert wing.destination == world.entities["enemy_0001"].position
+    scout = world.entities["army_0006"]
+    assert scout.move_target is not None and scout.move_target.y < wing.destination.y
+    assert scout.order_queue[0].target_entity_id == "enemy_0001"
+    restored = load_simulation_data(save_document(world))
+    restored.advance(10)
+    unit = restored.entities[scout.entity_id]
+    assert unit.order_queue[0].target_entity_id == "enemy_0001"
+    # The original screen finishes its opponent during the flanking move.
+    assert "enemy_0000" not in restored.entities
+    assert restored.entities["army_0000"].attack_target_id == "player_factory"
+
+
+def test_retreating_armor_covers_artillery_without_turning_back_to_pursue() -> None:
+    world = _two_cohorts(
+        EntityKind.ARTILLERY,
+        tuple((EntityKind.HEAVY_TANK, 19.5 + i % 5, 29.5 + i // 5) for i in range(30)),
+    )
+    world.advance(10)
+    armor, guns = world.opponents["ai"].squads
+    assert armor.phase is guns.phase is SquadPhase.RETREATING
+    assert armor.destination is not None and guns.destination is not None
+    enemy = world.entities["enemy_0000"].position
+    assert armor.destination.distance_to(enemy) < guns.destination.distance_to(enemy)
+    assert armor.destination.distance_to(guns.destination) <= opponent_ai.ASSEMBLY_RADIUS
+    assert all(not world.entities[key].pursue_target for key in armor.entity_ids + guns.entity_ids)
+
+
+def test_fast_decoy_leaving_weapon_range_is_not_handed_to_a_second_cohort() -> None:
+    world = _two_cohorts(EntityKind.LIGHT_TANK, ((EntityKind.SCOUT, 21.5, 33.5),))
+    world.advance(9)
+    screen, rear = world.opponents["ai"].squads
+    assert world.execute(AttackCommand(tuple(screen.entity_ids), "enemy_0000", "ai")).accepted
+    screen.phase = SquadPhase.ATTACKING
+    screen.destination = Point(28.5, 33.5)
+    world.advance()
+    assert all(
+        world.entities[key].attack_target_id == "player_factory"
+        for key in screen.entity_ids + rear.entity_ids
+    )
+
+
+def test_heavy_tanks_screen_a_close_artillery_group_without_diverting_it() -> None:
+    army = tuple(
+        (kind, x + i % 2, 30.5 + i // 2)
+        for kind, x in ((EntityKind.LIGHT_ARTILLERY, 33.5), (EntityKind.HEAVY_TANK, 35.5))
+        for i in range(6)
+    )
+    world = opponent_scenario(army, ((EntityKind.SCOUT, 22.5, 31.5),))
+    memory = world.opponents["ai"]
+    memory.squads = [
+        Squad(
+            entity_ids=[f"army_{i:04d}" for i in range(start, start + 6)],
+            phase=SquadPhase.ADVANCING,
+            target_id="player_factory",
+        )
+        for start in (0, 6)
+    ]
+    world.advance(10)
+    assert {world.entities[f"army_{i:04d}"].attack_target_id for i in range(6)} == {
+        "player_factory"
+    }
+    assert {world.entities[f"army_{i:04d}"].attack_target_id for i in range(6, 12)} == {
+        "enemy_0000"
+    }
 
 
 def test_large_local_army_uses_its_whole_force_and_dispatches_a_mass_attack() -> None:
@@ -163,6 +275,69 @@ def test_front_contact_does_not_starve_ready_rear_cohorts() -> None:
     ]
     simulation.advance(20)
     assert all(simulation.entities[f"army_{i:04d}"].pursue_target for i in range(24, 72))
+    assert all(
+        simulation.entities[f"army_{i:04d}"].attack_target_id == "player_factory"
+        for i in range(24, 72)
+    )
+    assert (
+        sum(
+            unit.attack_target_id == "enemy_0000" and unit.pursue_target
+            for unit in simulation.entities.values()
+        )
+        <= opponent_ai.MAX_SQUAD_SIZE
+    )
+
+
+def test_field_interception_prioritizes_actual_fire_then_splits_contacts() -> None:
+    army = tuple((EntityKind.LIGHT_TANK, 35.5 + i % 8, 32.5 + i // 8) for i in range(72))
+    game = opponent_scenario(
+        army, ((EntityKind.SCOUT, 25.5, 36.5), (EntityKind.LIGHT_TANK, 23.5, 36.5))
+    )
+    game.opponents["ai"].squads = [
+        Squad(
+            entity_ids=[f"army_{i:04d}" for i in range(start, start + 24)],
+            phase=SquadPhase.ADVANCING,
+            target_id="player_factory",
+        )
+        for start in (0, 24, 48)
+    ]
+    game.advance(9)
+    hit = game.entities["army_0000"]
+    hit.last_attacker_id = "enemy_0001"
+    hit.last_attacked_tick = game.tick
+
+    def pursuing(target: str) -> int:
+        return sum(
+            unit.pursue_target and unit.attack_target_id == target
+            for unit in game.entities.values()
+            if unit.owner_id == "ai"
+        )
+
+    game.advance()
+    assert pursuing("enemy_0001") == 24
+    assert pursuing("enemy_0000") == 0
+    game.advance(10)
+    assert pursuing("enemy_0001") == pursuing("enemy_0000") == 24
+    assert pursuing("player_factory") == 24
+
+
+def test_compact_industry_splits_armies_without_following_one_scout() -> None:
+    army = tuple((EntityKind.LIGHT_TANK, 28.5 + i % 16, 24.5 + i // 16) for i in range(320))
+    game = opponent_scenario(
+        army,
+        ((EntityKind.FACTORY, 12, 4), (EntityKind.FACTORY, 4, 12), (EntityKind.SCOUT, 22.5, 32.5)),
+    )
+    game.advance(40)
+    squads = game.opponents["ai"].squads
+    locks = [
+        game.entities[key].attack_target_id
+        for squad in squads
+        for key in squad.entity_ids
+        if game.entities[key].pursue_target
+    ]
+    assert locks.count("enemy_0002") <= opponent_ai.MAX_SQUAD_SIZE
+    assert {"player_factory", "enemy_0000", "enemy_0001"} <= set(locks)
+    assert len(locks) >= 280
 
 
 def test_large_army_still_rescues_a_base_without_recalling_the_whole_offensive() -> None:

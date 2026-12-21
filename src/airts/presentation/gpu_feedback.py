@@ -10,7 +10,15 @@ import pygame
 from airts.contracts.automations import AutomationKind, ConstructionParameters
 from airts.contracts.spatial import Point, PointTarget, PolygonRegion, SpatialTarget
 from airts.presentation.build_placement import BuildingLineDraft
-from airts.presentation.palette import RECLAIM_COLOR, REPAIR_COLOR, WORK_BEAM_WIDTH
+from airts.presentation.palette import (
+    RECLAIM_COLOR,
+    REPAIR_COLOR,
+    SITE_CORE,
+    SITE_MIN_RADIUS,
+    SITE_RIM,
+    SITE_RING,
+    WORK_BEAM_WIDTH,
+)
 from airts.presentation.rendering import reclaim_links
 from airts.presentation.ui.drawing import UiPainter
 from airts.presentation.visuals.catalog import APPEARANCES
@@ -376,15 +384,11 @@ class GPUFeedback:
                         triangles.extend((p.x, p.y, *rgba((*color[:3], 55))))
 
         for site in app.simulation.game_map.resource_sites or ():
-            shape(
-                Point(site.x + 1, site.y + 1),
-                (1, 1),
-                (0, 0, 0, 0),
-                (244, 63, 66),
-                2,
-                True,
-                pixels=(3, 3),
-            )
+            center = Point(site.x + 1, site.y + 1)
+            radius = (SITE_MIN_RADIUS, SITE_MIN_RADIUS)
+            shape(center, (1, 1), (0, 0, 0, 0), SITE_RIM, 3, True, pixels=radius)
+            shape(center, (1, 1), (0, 0, 0, 0), SITE_RING, 2, True, pixels=radius)
+            shape(center, (0, 0), SITE_CORE, circle=True, pixels=(2, 2))
         for automation in app.simulation.live_automations:
             if automation.kind is AutomationKind.CONSTRUCTION and automation.owner_id == "player":
                 params = automation.parameters

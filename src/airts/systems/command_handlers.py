@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import airts._native as _native
 from airts.contracts.automations import (
     AutomationKind,
     DefendParameters,
@@ -65,6 +65,7 @@ from airts.systems.assignment_state import state_for_assignment
 from airts.systems.repair_positions import select_repair_destinations
 from airts.systems.validation import validate_entities, validate_geometry
 from airts.world.entities import OrderKind, UnitOrder, UnitState
+from airts.world.units.catalog import EntityKind
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
@@ -469,7 +470,7 @@ def set_formation(simulation: Simulation, command: SetFormationCommand) -> Comma
         )
         entity.formation_goal = entity.formation_leg = None
         entity.order_queue = [
-            replace(order, formation_goal=None, formation_leg=None) for order in entity.order_queue
+            order._replace(formation_goal=None, formation_leg=None) for order in entity.order_queue
         ]
     if command.enabled:
         for entity in members:
@@ -598,18 +599,19 @@ def attack(simulation: Simulation, command: AttackCommand) -> CommandResult:
             "attack",
             ValidationFailure(ValidationPhase.OWNERSHIP, "TARGET_IS_FRIENDLY", "target_entity_id"),
         )
-    attackers = tuple(
-        key
+    units = [
+        unit
         for key in command.entity_ids
-        if simulation.entities[key].profile.attack_damage > 0
-        and simulation.entities[key].is_complete
-        and (not command.queued or simulation.entities[key].is_movable)
-    )
-    if not attackers:
+        if (unit := simulation.entities[key]).profile.attack_damage > 0
+        and unit.is_complete
+        and (not command.queued or unit.is_movable)
+    ]
+    if not units:
         return simulation._reject_validation(
             "attack",
             ValidationFailure(ValidationPhase.CAPABILITY, "ENTITY_CANNOT_ATTACK", "entity_ids"),
         )
+    attackers = tuple(unit.entity_id for unit in units)
     if command.queued:
         unit_orders.append_target_order(
             simulation,
@@ -618,16 +620,14 @@ def attack(simulation: Simulation, command: AttackCommand) -> CommandResult:
         )
         return simulation._accept("attack")
     automation_assignments.manual_override_many(simulation, attackers)
-    for entity_id in attackers:
-        entity = simulation.entities[entity_id]
-        entity.path.clear()
-        entity.move_target = None
-        movement.reset_movement_liveness(entity)
-        entity.attack_target_id = target.entity_id
-        entity.attack_gather_point = target.selection_position if entity.is_movable else None
-        entity.pursue_target = entity.is_movable
-        entity.state = UnitState.ATTACKING
-    formations.begin_attack(simulation, attackers)
+    if _native.set_attack(
+        units,
+        target.entity_id,
+        target.selection_position,
+        frozenset(kind for kind in EntityKind if kind.profile.movable),
+        UnitState.ATTACKING,
+    ):
+        formations.begin_attack(simulation, attackers)
     return simulation._accept("attack")
 
 

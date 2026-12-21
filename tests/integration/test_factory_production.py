@@ -253,6 +253,24 @@ def test_replacing_continuous_production_preserves_older_finite_jobs() -> None:
     assert simulation.automations[latest.automation_id or ""].reason_code == "FACTORY_QUEUED"
 
 
+def test_same_tick_live_job_order_survives_id_width_change_and_retirement(tmp_path: Path) -> None:
+    world = Simulation(runtime_map())
+    world._next_automation_number = 999
+    first = world.execute(CreateProductionCommand("factory", EntityKind.SCOUT, 2))
+    second = world.execute(CreateProductionCommand("factory", EntityKind.LIGHT_TANK, 1))
+    assert first.accepted and second.accepted and first.automation_id
+    save = tmp_path / "queue.json"
+    save_simulation(world, save)
+    loaded = load_simulation(save)
+    assert world.live_automations == loaded.live_automations
+    assert world.production_queue("factory") == loaded.production_queue("factory")
+    assert world.execute(CancelAutomationCommand(first.automation_id)).accepted
+    assert [job.automation_id for job in world.production_queue("factory")] == [
+        second.automation_id
+    ]
+    assert [job.automation_id for job in world.live_automations] == [second.automation_id]
+
+
 def test_exit_batch_sees_live_occupancy_and_keeps_blocker_order() -> None:
     simulation = Simulation(
         scenario_map(

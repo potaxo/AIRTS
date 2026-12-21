@@ -601,7 +601,7 @@ def _load_entities(
         recovery_retry_tick = _integer(
             entity.get("recovery_retry_tick"), "entity.recovery_retry_tick", minimum=0
         )
-        contact_wait_ticks = _integer(
+        contact_wait_ticks = _counter(
             entity.get("contact_wait_ticks"), "entity.contact_wait_ticks", minimum=0
         )
         defend_arrived = _boolean(entity.get("defend_arrived"), "entity.defend_arrived")
@@ -690,11 +690,11 @@ def _load_entities(
             if progress_distance_raw is None
             else _number(progress_distance_raw, "entity.progress_distance", minimum=0.0)
         )
-        no_progress_ticks = _integer(
+        no_progress_ticks = _counter(
             entity.get("no_progress_ticks", 0), "entity.no_progress_ticks", minimum=0
         )
-        route_ticks = _integer(entity.get("route_ticks", 0), "entity.route_ticks", minimum=0)
-        collision_pressure = _integer(
+        route_ticks = _counter(entity.get("route_ticks", 0), "entity.route_ticks", minimum=0)
+        collision_pressure = _counter(
             entity.get("collision_pressure", 0), "entity.collision_pressure", minimum=0
         )
         pursue_target = _boolean(entity.get("pursue_target", False), "entity.pursue_target")
@@ -756,12 +756,28 @@ def _load_entities(
         if pursue_target and attack_target_id is None:
             raise PersistenceError(f"entity {entity_id} cannot pursue without an attack target")
         if attack_gather_point is not None and (
-            not pursue_target
+            (
+                not pursue_target
+                and (
+                    state not in {UnitState.MOVING, UnitState.WAITING}
+                    or formation_leg is not None
+                    or hold_anchor is not None
+                )
+            )
             or not kind.profile.movable
             or kind.profile.attack_damage <= 0
             or not game_map.contains(attack_gather_point)
         ):
             raise PersistenceError(f"entity {entity_id} has an invalid attack gathering intent")
+        if state is UnitState.STANDBY and (
+            not kind.profile.movable
+            or kind.profile.attack_damage <= 0
+            or pursue_target
+            or path
+            or move_target is not None
+            or formation_leg is not None
+        ):
+            raise PersistenceError(f"entity {entity_id} has an invalid standby state")
         if order_queue and (hold_anchor is not None or not kind.profile.movable):
             raise PersistenceError(f"entity {entity_id} cannot carry a direct order queue")
         for order in order_queue:
@@ -825,7 +841,7 @@ def _load_entities(
                 entity.get("reclaim_target_id"), "entity.reclaim_target_id"
             ),
             pursue_target=pursue_target,
-            attack_cooldown=_integer(
+            attack_cooldown=_counter(
                 entity.get("attack_cooldown"), "entity.attack_cooldown", minimum=0
             ),
             last_attacker_id=last_attacker_id,
@@ -1909,6 +1925,13 @@ def _string_mapping(value: object, field: str) -> dict[str, str]:
 def _nullable_string_mapping(value: object, field: str) -> dict[str, str | None]:
     data = _mapping(value, field)
     return {key: _nullable_string(item, f"{field}.{key}") for key, item in data.items()}
+
+
+def _counter(value: object, field: str, minimum: int) -> int:
+    result = _integer(value, field, minimum)
+    if result > 2**63 - 1:
+        raise PersistenceError(f"{field} exceeds the native counter range")
+    return result
 
 
 def _integer(value: object, field: str, minimum: int | None = None) -> int:

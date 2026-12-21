@@ -29,12 +29,32 @@ if TYPE_CHECKING:
 
 
 def initial_patrol_indices(
-    simulation: Simulation, parameters: PatrolParameters, entity_ids: tuple[str, ...]
+    simulation: Simulation,
+    parameters: PatrolParameters,
+    entity_ids: tuple[str, ...],
+    *,
+    group_size: int | None = None,
 ) -> dict[str, int]:
     if len(parameters.waypoints) == 1:
         return dict.fromkeys(entity_ids, 0)
 
     waypoints = parameters.waypoints
+    if parameters.uses_corner_quadrants and parameters.uses_lanes(
+        group_size if group_size is not None else len(entity_ids)
+    ):
+        # Approach the facing edge in travel order. Sending equal numbers
+        # through the center to all four corners creates crossing queues.
+        first, _, opposite, _ = waypoints
+        cx, cy = (first.x + opposite.x) / 2, (first.y + opposite.y) / 2
+        edges = [
+            (point.x + waypoints[i - 1].x - 2 * cx, point.y + waypoints[i - 1].y - 2 * cy)
+            for i, point in enumerate(waypoints)
+        ]
+
+        def entry(p: Point) -> int:
+            return max(range(4), key=lambda i: edges[i][0] * (p.x - cx) + edges[i][1] * (p.y - cy))
+
+        return {key: entry(simulation.entities[key].position) for key in entity_ids}
     capacity = ceil(len(entity_ids) / len(waypoints))
     counts = [0] * len(waypoints)
     indices: dict[str, int] = {}
@@ -61,13 +81,18 @@ def allocate_line_defense(
     retained = {key: previous[key] for key in entity_ids if previous and key in previous}
     if existing_slots and len(retained) == len(entity_ids):
         retained_points = set(retained.values())
-        blocked = simulation._building_cells() | simulation._terrain_obstacles
+        blocked = simulation._building_cells()
         if (
             len(retained_points) == len(entity_ids)
             and retained_points <= set(existing_slots)
             and all(
                 movement.position_clear(
-                    point, radius, simulation.game_map.width, simulation.game_map.height, blocked
+                    point,
+                    radius,
+                    simulation.game_map.width,
+                    simulation.game_map.height,
+                    blocked,
+                    simulation._terrain_obstacles,
                 )
                 for point in retained_points
             )
@@ -98,11 +123,16 @@ def line_defense_slots(
     """Canonical line geometry for actual armies and future production previews."""
     spacing = max(1.0, radius * 2 + 0.12)
     rank_spacing = radius * 4 + 0.12
-    blocked = simulation._building_cells() | simulation._terrain_obstacles
+    blocked = simulation._building_cells()
     points = line_formation_points(target, count)
     if all(
         movement.position_clear(
-            point, radius, simulation.game_map.width, simulation.game_map.height, blocked
+            point,
+            radius,
+            simulation.game_map.width,
+            simulation.game_map.height,
+            blocked,
+            simulation._terrain_obstacles,
         )
         for point in points
     ) and all(a.distance_to(b) >= spacing - 1e-9 for a, b in zip(points, points[1:], strict=False)):
@@ -119,7 +149,12 @@ def line_defense_slots(
     def admit(point: Point) -> None:
         if (
             not movement.position_clear(
-                point, radius, simulation.game_map.width, simulation.game_map.height, blocked
+                point,
+                radius,
+                simulation.game_map.width,
+                simulation.game_map.height,
+                blocked,
+                simulation._terrain_obstacles,
             )
             or not reachable[floor(point.y), floor(point.x)]
         ):

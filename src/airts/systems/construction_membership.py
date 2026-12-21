@@ -15,10 +15,9 @@ def cancel_queued_construction(simulation: Simulation, builder_ids: tuple[str, .
     selected = frozenset(builder_ids)
     if not selected:
         return
-    for automation in simulation.live_automations:
+    for automation in simulation._live_jobs(AutomationKind.CONSTRUCTION):
         if (
-            automation.kind is AutomationKind.CONSTRUCTION
-            and automation.status is AutomationStatus.WAITING
+            automation.status is AutomationStatus.WAITING
             and automation.reason_code == "BUILDERS_QUEUED"
             and selected.intersection(automation.entity_ids)
         ):

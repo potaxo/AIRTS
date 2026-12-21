@@ -26,7 +26,29 @@ from airts.navigation.collision.returning import (
     _recovery_regions,
     _return_anchors,
 )
-from airts.world._numeric import BoolArray, FloatArray, IntArray
+from airts.world._numeric import BoolArray, FloatArray, IntArray, run_dense_chunks
+
+
+class ContactScratch:
+    """Private work arrays for one solve. No returned trajectory aliases these buffers."""
+
+    def __init__(self) -> None:
+        self.screened = np.empty((0, 7), dtype=np.int64)
+        self.flags = np.empty((3, 0), dtype=np.bool_)
+        self.indices = np.empty((2, 0), dtype=np.int64)
+        self.distances = np.empty((2, 0), dtype=np.float64)
+        self.planes = np.empty((0, 3), dtype=np.float64)
+
+    def ensure(self, count: int, extra_planes: int) -> None:
+        capacity = self.flags.shape[1]
+        if count > capacity:
+            capacity = max(count, capacity * 2)
+            self.screened = np.empty((capacity, 7), dtype=np.int64)
+            self.flags = np.empty((3, capacity), dtype=np.bool_)
+            self.indices = np.empty((2, capacity), dtype=np.int64)
+            self.distances = np.empty((2, capacity), dtype=np.float64)
+        if count + extra_planes > len(self.planes):
+            self.planes = np.empty((capacity + extra_planes, 3), dtype=np.float64)
 
 
 def advance_positions(
@@ -51,6 +73,7 @@ def advance_positions(
     recovery_status: IntArray | None = None,
     contact_cohorts: IntArray | None = None,
     neighbor_rows: ContactNeighborRows | None = None,
+    workspace: ContactScratch | None = None,
 ) -> tuple[FloatArray, BoolArray, int]:
     """Bounded contact prediction followed by continuous, serial certification.
 
@@ -66,16 +89,18 @@ def advance_positions(
     metrics = np.zeros(4, dtype=np.int64) if work is None else work
     rows = neighbor_rows or uncached_contacts(positions, radii, speeds, obstacles)
     spatial = rows.spatial
-    scratch = np.empty(n, dtype=np.int64)
-    capacity = (ceil((spatial.maximum_step + spatial.maximum_radius) * 2) + 2) ** 2 + 4
-    planes = np.empty((n + capacity, 3), dtype=np.float64)
+    if workspace is None:
+        workspace = ContactScratch()
+    extra = (ceil((spatial.maximum_step + spatial.maximum_radius) * 2) + 2) ** 2 + 4
+    workspace.ensure(n, extra)
+    scratch, parents = workspace.indices[:, :n]
+    planes = workspace.planes[: n + extra]
     intent = _prepare(
         positions,
         targets,
         goals,
         radii,
         speeds,
-        order,
         active,
         stationary,
         obstacles,
@@ -93,13 +118,10 @@ def advance_positions(
         scratch,
         planes,
     )
-    yielded = np.zeros(n, dtype=np.bool_)
-    relaying = np.zeros(n, dtype=np.bool_)
-    parents = np.arange(n, dtype=np.int64)
-    depths = np.zeros(n, dtype=np.float64)
-    minimum_distances = np.full(n, 1e30, dtype=np.float64)
-    coincident = np.zeros(n, dtype=np.bool_)
-    checks = intent.checks + _native.predict(
+    yielded, relaying, coincident = workspace.flags[:, :n]
+    depths, minimum_distances = workspace.distances[:, :n]
+    screened = workspace.screened[:n] if neighbor_rows is not None else None
+    inputs = (
         positions,
         radii,
         order,
@@ -123,8 +145,18 @@ def advance_positions(
         minimum_distances,
         coincident,
         intent.demands,
+        screened,
     )
-    seed, recovery_checks, restored = _recover(
+    if screened is not None:
+        fringe_step = float(intent.speeds.max())
+        moving = bool(intent.active.any() or intent.preferred.any())
+
+        def screen(_: int, start: int, stop: int) -> None:
+            _native.screen_contacts(inputs, start, stop, moving, fringe_step, speeds)
+
+        run_dense_chunks(n, screen)
+    checks = intent.checks + _native.predict(*inputs)
+    seed, recovery_checks = _recover(
         intent,
         positions,
         goals,
@@ -146,18 +178,17 @@ def advance_positions(
         depths,
         minimum_distances,
         coincident,
+        workspace.screened[:n],
     )
-    # An accepted opening probe can restore a leader's full speed envelope.
-    walls = intent.walls
-    if restored:
-        walls = _wall_rows(positions, radii, intent.speeds, obstacles, planes)
+    # A promoted leader uses half speed. Restoring full speed and passive
+    # status together leaves the same displacement cap for certification.
     result = positions + seed
     checks += recovery_checks + _native.certify(
         positions,
         radii,
         order,
         rows,
-        walls,
+        intent.walls,
         intent.speeds,
         intent.active,
         intent.preferred,
@@ -167,6 +198,7 @@ def advance_positions(
         metrics,
         seed,
         result,
+        screened,
     )
     return result, pressure, checks
 
@@ -230,7 +262,6 @@ def _prepare(
     goals: FloatArray,
     radii: FloatArray,
     speeds: FloatArray,
-    order: IntArray,
     active: BoolArray,
     stationary: BoolArray,
     obstacles: BoolArray,
@@ -272,6 +303,9 @@ def _prepare(
         if stationary[key] and (targets[key, 0] != x or targets[key, 1] != y):
             needs_goal_index = True
         gx, gy = goals[key, 0] - x, goals[key, 1] - y
+        if gx == 0 and gy == 0:
+            goal_distances[key] = 0
+            continue
         goal_distances[key] = hypot(gx, gy)
         length = max(goal_distances[key], 1e-9)
         headings[key, 0], headings[key, 1] = gx / length, gy / length
@@ -360,7 +394,9 @@ def _prepare(
         driven = active.copy()
     walls = _wall_rows(positions, radii, speeds, obstacles, planes)
     offsets, coefficients = walls
-    for key in order:
+    # Preferences are independent. Only prediction and certification need
+    # the submission order. Keep this traversal contiguous.
+    for key in range(len(positions)):
         if recovery_modes[regions[key]] == 2:
             # Joint return owns this body's complete displacement. Its ordinary
             # route preference would only predict corrections discarded when
@@ -369,6 +405,8 @@ def _prepare(
             continue
         x, y = positions[key]
         dx, dy = targets[key, 0] - x, targets[key, 1] - y
+        if dx == 0 and dy == 0:
+            continue
         distance = hypot(dx, dy)
         if distance <= 1e-9:
             continue
@@ -508,7 +546,8 @@ def _recover(
     depths: FloatArray,
     minimum_distances: FloatArray,
     coincident: BoolArray,
-) -> tuple[FloatArray, int, bool]:
+    screened: IntArray,
+) -> tuple[FloatArray, int]:
     spatial = neighbors.spatial
     bucket_size, columns, rows = spatial.bucket_size, spatial.columns, spatial.rows
     heads, links = spatial.heads, spatial.links
@@ -518,7 +557,6 @@ def _recover(
     regions, recovery_modes = intent.regions, intent.recovery_modes
     recovery_leaders, geometric_leaders = intent.recovery_leaders, intent.geometric_leaders
     joint_probe = intent.joint_probe
-    restored = False
     # Start certificates from one feasible all-body trajectory, rather than
     # imposing zero motion on the unprocessed interior of an overlap component.
     seed, seed_checks = _release_contacts(
@@ -548,6 +586,7 @@ def _recover(
         relaying,
         contact_cohorts,
         neighbors,
+        screened,
     )
     checks = seed_checks
     checks += _return_anchors(
@@ -600,7 +639,6 @@ def _recover(
                 if geometric_leaders[leader]:
                     # The certified trial owns this weak body's complete step.
                     # Undo opening-only promotion without touching business intent.
-                    restored = True
                     speeds[leader] *= 2.0
                     active[leader], stationary[leader] = False, True
     for key in range(len(positions)):
@@ -617,7 +655,7 @@ def _recover(
                 # goal as a new request; never-fulfilled requests keep their age.
                 fulfilled = recovery_released is not None and recovery_released[key]
                 recovery_status[key] = 2 if recovering[key] and not fulfilled else 1
-    return seed, checks, restored
+    return seed, checks
 
 
 @cache

@@ -14,7 +14,7 @@ from airts.contracts.automations import (
 from airts.presentation.palette import PROGRESS_COLOR, PROGRESS_TRACK
 from airts.presentation.progress import current_production
 from airts.presentation.ui import theme
-from airts.presentation.ui.drawing import UiPainter
+from airts.presentation.ui.drawing import UiPainter, portrait
 from airts.simulation import Simulation
 from airts.world.entities import Entity
 from airts.world.units.catalog import BUILDABLE_KINDS, EntityKind
@@ -99,10 +99,11 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
     row_gap = max(4, round(5 * view.ui_scale))
     selected = view._selected_entities_for_draw()
     read_only = any(entity.owner_id != "player" for entity in selected)
+    kinds = Counter(entity.kind for entity in selected)
     inspected = view.simulation.entities.get(view.inspected_entity_id or "")
     if selected:
         health = sum(entity.health for entity in selected)
-        maximum = sum(entity.kind.profile.max_health for entity in selected)
+        maximum = sum(kind.profile.max_health * count for kind, count in kinds.items())
         label = (
             f"Enemy selected: {len(selected)}"
             if read_only
@@ -110,8 +111,12 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
             if len(selected) > 1
             else selected[0].state.value.title()
         )
-        view.ui.small_text(screen, f"{label} | HP {health}/{maximum}", (x, y), theme.MUTED)
-        y += 24
+        view.ui.small_text(screen, f"{label} | HP {health}/{maximum}", (x, y + 6), theme.TEXT)
+        bar = pygame.Rect(x, y + 28, panel.width - 24, 5)
+        screen.fill(theme.TRACK, bar)
+        bar.width = round(bar.width * health / maximum)
+        screen.fill(theme.SUCCESS if health * 2 > maximum else theme.ACCENT, bar)
+        y += 36
         if read_only:
             teams = {slot.owner_id: slot.team for slot in view.simulation.game_map.match_slots}
             for owner, count in sorted(Counter(entity.owner_id for entity in selected).items()):
@@ -134,13 +139,22 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
             y = draw_upgrade_controls(view, screen, (inspected,), x, y, read_only=True)
         view._type_buttons.clear()
         return y
-    kinds: dict[EntityKind, int] = {}
-    for entity in view._selected_entities_for_draw():
-        kinds[entity.kind] = kinds.get(entity.kind, 0) + 1
     view._type_buttons.clear()
     if not kinds:
-        view.ui.small_text(screen, "Select a unit or building.", (x, y), theme.MUTED)
-        return y + 24
+        box = pygame.Rect(0, 0, 60, 60)
+        box.midtop = (panel.centerx, y + 38)
+        theme.brackets(screen, box, theme.HIGHLIGHT, 12)
+        pygame.draw.circle(screen, theme.EDGE, box.center, 19, 2)
+        pygame.draw.circle(screen, theme.CYAN, box.center, 4)
+        assert view.ui.small_font is not None
+        for i, line in enumerate(("Select a unit or building.", "Drag to select a group.")):
+            view.ui.small_text(
+                screen,
+                line,
+                (panel.centerx - view.ui.small_font.size(line)[0] // 2, box.bottom + 20 + i * 24),
+                theme.TEXT if not i else theme.MUTED,
+            )
+        return box.bottom + 70
     if len(kinds) > 1:
         for kind, count in sorted(kinds.items(), key=lambda item: item[0].value):
             rectangle = pygame.Rect(x, y, panel.width - 24, row_height)
@@ -149,6 +163,7 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
                 rectangle,
                 f"{kind.value.replace('_', ' ').title()}  x{count}",
                 active=view.inspected_kind is kind,
+                kind=kind,
             )
             view._type_buttons.append((rectangle, kind))
             y += row_height + row_gap
@@ -185,21 +200,25 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
     )
     if count > 1:
         detail_title += f" x{count}"
-    view.ui.text(screen, detail_title, (x, y), theme.ACCENT)
-    y += 28
+    icon = pygame.Rect(x, y, 44, 44)
+    screen.fill(theme.TRACK, icon)
+    theme.brackets(screen, icon, theme.EDGE)
+    screen.blit(portrait(detail_kind, 40), (x + 2, y + 2))
+    view.ui.text(screen, detail_title, (x + 54, y + 1), theme.ACCENT)
+    y += 26
     if detail_kind.profile.category is EntityCategory.BUILDING:
         price = (
             f"Cost {profile.construction_cost}"
             if profile.construction_cost
             else "Starting building"
         )
-        view.ui.small_text(screen, price, (x, y), theme.MUTED)
+        view.ui.small_text(screen, price, (x + 54, y), theme.MUTED)
         y += 24
     if profile.movable and not profile.can_build:
         view.ui.small_text(
             screen,
-            f"Damage {profile.attack_damage} | Range {profile.attack_range} | Speed {profile.movement_speed}",
-            (x, y),
+            f"Damage {profile.attack_damage} | Range {profile.attack_range:g} | Speed {profile.movement_speed:g}",
+            (x + 54, y),
             theme.MUTED,
         )
         y += 28
@@ -207,10 +226,10 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
         view.ui.small_text(
             screen,
             f"Build {profile.build_range:g} | Repair {profile.repair_range:g} | Work {profile.build_speed:g}/tick",
-            (x, y - 10),
+            (x + 54, y),
             theme.SUCCESS,
         )
-        y += 22
+        y += 26
         for kind in BUILDABLE_KINDS if profile.can_build else ():
             rectangle = pygame.Rect(x, y, panel.width - 24, row_height)
             label = (
@@ -225,6 +244,7 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
                     f"{label} ({kind.profile.construction_cost})", rectangle.width - 8
                 ),
                 active=view.placement_kind is kind,
+                kind=kind,
             )
             view._command_buttons.append((rectangle, f"build:{kind.value}"))
             y += row_height + row_gap
@@ -268,6 +288,7 @@ def _draw_contents(view: SelectionView, screen: pygame.Surface) -> int:
                 name,
                 view.ui.fit_small_text(f"{label} ({pending})", name.width - 8),
                 active=view.production_detail_kind is kind,
+                kind=kind,
             )
             view.ui.button(screen, plus, "+")
             view.ui.button(screen, minus, "-")

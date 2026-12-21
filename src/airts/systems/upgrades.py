@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import airts._native as _native
 from airts.contracts.commands import (
     CancelUpgradeCommand,
     CommandResult,
@@ -15,6 +16,7 @@ from airts.contracts.events import EventType
 from airts.systems import economy
 from airts.systems.validation import validate_entities
 from airts.world.entities import Entity
+from airts.world.units.catalog import EntityKind
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
@@ -102,11 +104,8 @@ def cancel_upgrade(simulation: Simulation, command: CancelUpgradeCommand) -> Com
 
 
 def advance_upgrades(simulation: Simulation) -> None:
-    for entity in simulation.entities.values():
-        if not entity.upgrade.remaining_ticks and not entity.upgrade.queued_count:
-            continue
-        if not entity.is_complete:
-            continue
+    eligible = frozenset(kind for kind in EntityKind if kind.upgrades)
+    for entity in _native.pending_upgrades(simulation.entities, eligible):
         if entity.upgrade.remaining_ticks:
             entity.upgrade.remaining_ticks -= 1
             if entity.upgrade.remaining_ticks == 0:

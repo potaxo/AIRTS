@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import airts._native as _native
 from airts.contracts.commands import AttackCommand, RepairBuildingCommand
 from airts.contracts.events import EventType
 from airts.navigation.pathfinding import PathfindingError, RouteDeferred
@@ -27,6 +28,7 @@ def continuing_ids(simulation: Simulation, entity_ids: tuple[str, ...]) -> froze
             simulation.entities[key].path
             or simulation.entities[key].order_queue
             or simulation.entities[key].pursue_target
+            or simulation.entities[key].attack_gather_point is not None
             or simulation.entities[key].repair_target_id is not None
             or simulation.entities[key].reclaim_target_id is not None
         )
@@ -51,19 +53,19 @@ def append_target_order(
 
 def drive_order_queues(simulation: Simulation) -> None:
     pending = sorted(
-        key
-        for key, entity in simulation.entities.items()
-        if entity.order_queue
-        and not entity.path
+        entity.entity_id
+        for entity in _native.queued_units(simulation.entities)
+        if not entity.path
         and not entity.pursue_target
+        and entity.attack_gather_point is None
         and entity.repair_target_id is None
         and entity.reclaim_target_id is None
-        and key not in simulation.assignments
+        and entity.entity_id not in simulation.assignments
     )
     if not pending:
         return
-    waiting = formations.waiting_members(simulation)
-    if waiting:
+    if any(simulation.entities[key].formation_leg is not None for key in pending):
+        waiting = formations.waiting_members(simulation)
         pending = [key for key in pending if key not in waiting]
         if not pending:
             return

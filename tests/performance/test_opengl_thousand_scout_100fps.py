@@ -15,6 +15,7 @@ from airts.presentation.opengl_renderer import (
     OpenGLRenderer,
 )
 from airts.presentation.palette import TERRAIN_COLORS
+from airts.presentation.visuals.terrain import DETAIL_MIN_TILE, terrain_surface
 from airts.simulation import Simulation
 from airts.world.skirmish import create_skirmish_map
 
@@ -165,6 +166,7 @@ def test_native_4k_large_map_terrain_texture_preserves_cells_through_camera_chan
             for x, terrain in enumerate(row):
                 offset = (y * 320 + x) * 3
                 assert texture[offset : offset + 3] == bytes(TERRAIN_COLORS[terrain])
+        overview = terrain_surface(simulation.game_map, detailed=False)
         for zoom in (0, 4, 4):
             app.zoom_camera(zoom, app.canvas_rect.center)
             app.pan_camera(15, -10)
@@ -176,7 +178,11 @@ def test_native_4k_large_map_terrain_texture_preserves_cells_through_camera_chan
                 screen_y = int(app.map_origin[1] + (y + 0.5) * app.tile_size)
                 assert app.canvas_rect.collidepoint(screen_x, screen_y)
                 pixel = target.read_pixel((screen_x, DISPLAY_SIZE[1] - 1 - screen_y))
-                assert tuple(pixel[:3]) == TERRAIN_COLORS[simulation.game_map.terrain[y][x]]
+                assert tuple(pixel[:3]) == (
+                    TERRAIN_COLORS[simulation.game_map.terrain[y][x]]
+                    if app.tile_size >= DETAIL_MIN_TILE
+                    else tuple(overview.get_at((x, y))[:3])
+                )
         probe = RealFpsProbe()
         for index in range(MEASURED_FRAMES):
             app.pan_camera(4 if index % 2 else -4, 0)

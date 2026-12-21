@@ -22,7 +22,7 @@ from airts.presentation.progress import building_progress, current_production
 from airts.presentation.rendering import SoftwareRenderer
 from airts.presentation.ui.selection import draw_selection
 from airts.presentation.visuals.catalog import APPEARANCES
-from airts.presentation.visuals.gpu import ENTITY_FLOATS, pack_entities
+from airts.presentation.visuals.gpu import ENTITY_FLOATS, STYLE_ROWS, pack_entities
 from airts.simulation import Simulation
 from airts.world.units.catalog import EntityKind
 
@@ -90,8 +90,10 @@ def test_unselected_building_progress_pixels_and_gpu_batch_lifecycle(
     values = array("f")
     values.frombytes(packed)
     offset = list(world.entities).index(entity_id) * ENTITY_FLOATS
-    assert values[offset + 24] == pytest.approx(fraction)
-    assert values[offset + 26] == 1  # GPU anchors progress below this building.
+    assert values[offset + 9] == pytest.approx(fraction)
+    assert (
+        STYLE_ROWS[int(values[offset + 11]) >> 3][11] == 1
+    )  # GPU anchors progress below this building.
     assert world.export_state() == before
     if finish:
         world.advance(duration - duration // 2)
@@ -161,6 +163,23 @@ def test_production_panel_blue_track_only_follows_current_kind(progress_app: Air
         )
 
 
+def check_factory_brackets(app: AirtsApp, image: pygame.Surface) -> None:
+    left, top = app.screen_point(app.simulation.entities["factory"].position)
+    center = app.screen_point(app.simulation.entities["factory"].selection_position)
+    assert image.get_at((left - 2, top - 2))[:3] == (255, 255, 255)
+    assert image.get_at((center[0], top - 2))[:3] != (255, 255, 255)
+
+
+def test_software_selection_brackets_hug_the_building_through_zoom(progress_app: AirtsApp) -> None:
+    app = progress_app
+    app.selected_entities = {"factory"}
+    for zoom in (1.0, 0.2):
+        app.camera.zoom = zoom
+        surface = pygame.Surface(app.window_size)
+        app._software_renderer.draw_entities(app, surface)
+        check_factory_brackets(app, surface)
+
+
 @pytest.mark.performance
 def test_native_progress_bar_stays_below_building_with_fixed_thickness_through_zoom(
     progress_app: AirtsApp,
@@ -168,6 +187,7 @@ def test_native_progress_bar_stays_below_building_with_fixed_thickness_through_z
     app = progress_app
     assert app.simulation.execute(UpgradeEntityCommand("income")).accepted
     app.simulation.advance(215)
+    app.selected_entities = {"factory"}
     for source in ("factory", "center"):
         assert app.simulation.execute(
             CreateProductionCommand(source, EntityKind.BUILDER, 1)
@@ -190,6 +210,7 @@ def test_native_progress_bar_stays_below_building_with_fixed_thickness_through_z
             image = pygame.image.frombytes(
                 target.framebuffer.read(components=3), app.window_size, "RGB", True
             )
+            check_factory_brackets(app, image)
             for entity_id in ("factory", "center", "income"):
                 entity = app.simulation.entities[entity_id]
                 center = entity.selection_position

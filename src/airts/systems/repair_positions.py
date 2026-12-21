@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from functools import lru_cache
 from math import ceil, floor, inf
 from typing import TYPE_CHECKING
 
-from airts.contracts.automations import RepairParameters, RepairPhase
+from airts.contracts.automations import AutomationKind, RepairParameters, RepairPhase
 from airts.contracts.spatial import Point
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.pathfinding import PathfindingError, PathResult
@@ -50,24 +51,33 @@ def repair_position_clear(simulation: Simulation, entity: Entity, point: Point) 
     return True
 
 
+@lru_cache(maxsize=128)
+def _hub_slots(center: Point, radius: float) -> tuple[tuple[int, int, Point], ...]:
+    """Only immutable geometry is shared. Occupancy and terrain belong to the live map."""
+    return tuple(
+        (x, y, point)
+        for y in range(floor(center.y - radius), ceil(center.y + radius))
+        for x in range(floor(center.x - radius), ceil(center.x + radius))
+        if (point := Point(x + 0.5, y + 0.5)).distance_to(center) <= radius
+    )
+
+
 def service_area(simulation: Simulation, building: Entity) -> tuple[Point, ...]:
     """Static goals preserve the shared routing field across an entire repair group."""
-    candidates: Iterator[Point]
-    if building.kind is EntityKind.REPAIR_HUB:
-        center = building.selection_position
-        radius = building.profile.repair_range
-        candidates = (
-            Point(x + 0.5, y + 0.5)
-            for y in range(floor(center.y - radius), ceil(center.y + radius))
-            for x in range(floor(center.x - radius), ceil(center.x + radius))
-            if Point(x + 0.5, y + 0.5).distance_to(center) <= radius
-        )
-    else:
-        candidates = iter(simulation._interaction_points(building))
     blocked = simulation._building_cells()
+    if building.kind is EntityKind.REPAIR_HUB:
+        mask = simulation._routes.obstacle_mask(blocked)
+        height, width = mask.shape
+        return tuple(
+            point
+            for x, y, point in _hub_slots(
+                building.selection_position, building.profile.repair_range
+            )
+            if 0 <= x < width and 0 <= y < height and not mask[y, x]
+        )
     return tuple(
         point
-        for point in candidates
+        for point in simulation._interaction_points(building)
         if simulation.game_map.is_passable(point)
         and simulation.game_map.cell_for(point) not in blocked
     )
@@ -118,7 +128,7 @@ def _slot_available(simulation: Simulation, entity: Entity) -> Callable[[Point],
     own_radius = collision_radius(entity.kind)
     reserved = [
         (other.move_target, collision_radius(other.kind))
-        for automation in simulation.live_automations
+        for automation in simulation._live_jobs(AutomationKind.REPAIR_AND_RETURN)
         if isinstance(automation.parameters, RepairParameters)
         for key, phase in automation.parameters.phases.items()
         if phase is RepairPhase.TRAVELING

@@ -45,6 +45,62 @@ from airts.world.map import footprint_cells, load_map_data
 from airts.world.units.catalog import EntityKind
 
 
+def _volley(first: str = "light_tank") -> Simulation:
+    world = Simulation(
+        scenario_map(
+            "volley",
+            "Volley",
+            (24, 16),
+            [
+                placement("first", first, 5.5, 5.5),
+                placement("second", "light_tank", 5.5, 6.5),
+                placement("weak", "builder", 9.5, 5.5, owner="enemy"),
+                placement("backup", "builder", 10.5, 5.5, owner="enemy"),
+            ],
+        )
+    )
+    world.entities["weak"].health = 12
+    return world
+
+
+@pytest.mark.parametrize("delay", [0, 2])
+def test_automatic_fire_shares_lethal_shots_across_launch_and_reload(
+    delay: int, tmp_path: Path
+) -> None:
+    world = _volley()
+    world.entities["second"].attack_cooldown = delay
+    world.advance()
+    if delay:
+        assert len(world.projectiles) == 1
+        assert not world.entities["second"].pursue_target
+        path = tmp_path / "volley.json"
+        save_simulation(world, path)
+        world = load_simulation(path)
+        world.advance()
+    assert {p.source_entity_id: p.target_entity_id for p in world.projectiles.values()} == {
+        "first": "weak",
+        "second": "backup",
+    }
+
+
+def test_saturated_target_spares_cooldown_but_respects_player_focus() -> None:
+    world = _volley()
+    world.remove_entity("backup")
+    world.advance()
+    assert len(world.projectiles) == 1
+    assert world.entities["second"].attack_cooldown == 0
+    focused = _volley()
+    assert focused.execute(AttackCommand(("first", "second"), "weak")).accepted
+    focused.advance()
+    assert [p.target_entity_id for p in focused.projectiles.values()] == ["weak", "weak"]
+
+
+def test_fixed_impact_shell_does_not_reserve_tracking_damage() -> None:
+    world = _volley("artillery")
+    world.advance()
+    assert [p.target_entity_id for p in world.projectiles.values()] == ["weak", "weak"]
+
+
 def test_cooling_locked_weapons_keep_pursuit_without_building_unused_target_queries() -> None:
     simulation = Simulation(
         scenario_map(
@@ -338,7 +394,31 @@ def test_player_control_suppresses_only_commanded_units_and_background_control_d
     assert background.entities["support"].last_player_control_tick is None
 
 
-def test_destroyed_ordered_target_converts_survivors_to_gathering_and_continues_after_save(
+def test_target_loss_releases_pursuers_without_overwriting_defense_or_fifo() -> None:
+    world = support_world()
+    defense = world._execute_command(
+        CreateDefendCommand(("support",), PointTarget(Point(10, 10.5))), record=False
+    )
+    assert defense.accepted
+    assert world.execute(AttackCommand(("shooter", "held"), "enemy")).accepted
+    tail = Point(3.5, 20.5)
+    assert world.execute(MoveCommand(("held",), tail, queued=True)).accepted
+    world.advance()
+    defender = world.entities["support"]
+    assert defender.pursue_target
+    assert world.execute(RemoveEntityCommand("enemy")).accepted
+    assert world.assignments["support"] == defense.automation_id
+    assert defender.state is UnitState.DEFENDING and not defender.order_queue
+    assert [order.position for order in world.entities["held"].order_queue] == [tail]
+    assert not world.entities["shooter"].order_queue
+    assert world.entities["shooter"].attack_gather_point == Point(16.5, 10.5)
+    for key in ("shooter", "held", "support"):
+        unit = world.entities[key]
+        assert unit.attack_target_id is None and not unit.pursue_target
+        assert unit.route_ticks == unit.no_progress_ticks == 0
+
+
+def test_destroyed_ordered_target_stops_in_range_and_continues_after_save(
     tmp_path: Path,
 ) -> None:
     simulation = support_world()
@@ -353,20 +433,65 @@ def test_destroyed_ordered_target_converts_survivors_to_gathering_and_continues_
             if "enemy" not in world.entities:
                 break
         assert "enemy" not in world.entities
-        assert all(world.entities[key].order_queue for key in ids)
-        orders = [world.entities[key].order_queue[0] for key in ids]
-        assert len({order.position for order in orders}) == len(ids)
-        assert {order.group_goal for order in orders} == {
-            min(
-                (order.position for order in orders),
-                key=lambda p: (p.distance_to(Point(16.5, 10.5)), p.y, p.x),
-            )
-        }
-        assert all(world.entities[key].state is UnitState.MOVING for key in ids)
+        for key in ids:
+            unit = world.entities[key]
+            assert not unit.order_queue and not unit.pursue_target
+            assert unit.attack_target_id is None
         world.advance(120)
-        assert all(world.entities[key].position.distance_to(Point(16.5, 10.5)) < 2 for key in ids)
+        for key in ids:
+            unit = world.entities[key]
+            assert unit.state is UnitState.STANDBY
+            assert unit.position.distance_to(Point(16.5, 10.5)) <= unit.profile.attack_range
+            assert not unit.path and unit.attack_gather_point is None
     assert simulation.export_state() == loaded.export_state()
     assert run_replay(capture_replay(simulation)).export_state() == simulation.export_state()
+
+
+@pytest.mark.parametrize("routed", [False, True])
+def test_lost_target_approach_preserves_travel_without_a_fifo_and_yields_to_orders(
+    tmp_path: Path,
+    routed: bool,
+) -> None:
+    world = support_world()
+    assert world.execute(AttackCommand(("distant", "support"), "enemy")).accepted
+    if routed:
+        world.advance()
+    unit = world.entities["distant"]
+    route = list(unit.path)
+    assert bool(route) is routed
+    assert world.remove_entity("enemy").accepted
+    assert unit.path == route and not unit.order_queue
+    assert unit.attack_gather_point == Point(16.5, 10.5)
+    assert world.execute(StopCommand(("support",))).accepted
+    assert world.entities["support"].attack_gather_point is None
+    save_simulation(world, tmp_path / "approach.json")
+    restored = load_simulation(tmp_path / "approach.json")
+    for game in (world, restored):
+        game.advance(120)
+        traveler = game.entities["distant"]
+        assert traveler.state is UnitState.STANDBY
+        assert traveler.position.distance_to(Point(16.5, 10.5)) <= traveler.profile.attack_range
+        assert traveler.attack_gather_point is None and not traveler.path
+        assert game.execute(MoveCommand(("distant",), Point(2.5, 20.5))).accepted
+        assert traveler.state is UnitState.MOVING
+    assert world.export_state() == restored.export_state()
+
+
+def test_standby_after_target_loss_ignores_support_even_after_manual_cooldown() -> None:
+    data = support_world().game_map.to_dict()
+    data["entities"].append(
+        {"id": "lost", "kind": "builder", "owner": "enemy", "position": [5.5, 12.5]}
+    )
+    game = Simulation(load_map_data(data))
+    assert game.execute(AttackCommand(("support",), "lost")).accepted
+    assert game.remove_entity("lost").accepted
+    shooter = game.entities["shooter"]
+    shooter.attack_cooldown = game.COMBAT_SUPPORT_MANUAL_COOLDOWN_TICKS + 2
+    game.advance(shooter.attack_cooldown)
+    support = game.entities["support"]
+    assert game.entities["held"].pursue_target
+    assert support.state is UnitState.STANDBY and not support.pursue_target
+    assert not support.path
 
 
 def test_unreachable_attackers_leave_route_allowance_for_reachable_members() -> None:

@@ -2,9 +2,6 @@
 
 from math import floor, hypot, sqrt
 
-import numpy as np
-
-from airts.contracts.spatial import Point
 from airts.navigation.collision._compile import compile_collision
 from airts.world._numeric import BoolArray, FloatArray, IntArray
 from airts.world.units.catalog import EntityKind
@@ -50,14 +47,6 @@ def _solve_step(
         along = min(upper, max(lower, tx * vx + ty * vy))
         rx, ry = bx + tx * along, by + ty * along
     return rx, ry, True
-
-
-def constrained_step(
-    preferred: Point, maximum: float, planes: list[tuple[float, float, float]]
-) -> Point | None:
-    coefficients = np.asarray(planes, dtype=np.float64).reshape((-1, 3))
-    x, y, feasible = _solve_step(preferred.x, preferred.y, maximum, coefficients, len(planes))
-    return Point(x, y) if feasible else None
 
 
 @compile_collision

@@ -10,7 +10,7 @@ from airts.navigation.collision.neighbor_cache import (
     ContactNeighborWorkspace,
 )
 from airts.navigation.collision.returning import _project_anchor_gradient, _return_anchors
-from airts.navigation.collision.solver import advance_positions
+from airts.navigation.collision.solver import ContactScratch, advance_positions
 from airts.world._numeric import DENSE_QUERY_MIN_ROWS, BoolArray, FloatArray, IntArray
 
 
@@ -42,13 +42,29 @@ def test_speed_limited_motion_still_stops_at_each_map_edge(axis: int, side: floa
 
 def test_dense_contact_rows_include_boundary_and_coincident_pairs_after_reuse() -> None:
     n = DENSE_QUERY_MIN_ROWS
-    points = np.full((n + 1, 2), 8.0)
+    ids = np.arange(n + 1, dtype=np.int64)
+    points = np.column_stack((4.0 + ids % 33, 4.0 + ids // 33))
     points[:4] = [(0, 0), (0, 0), (1, 0), (np.nextafter(1.0, 2.0), 0)]
-    obstacles = np.zeros((10, 10), dtype=np.bool_)
+    obstacles = np.zeros((40, 40), dtype=np.bool_)
     workspace = ContactNeighborWorkspace()
     for size in (n, n + 1, n):
         rows = workspace.prepare(points[:size], np.full(size, 0.25), np.full(size, 0.25), obstacles)
         assert rows is not None
+        active = np.zeros(size, dtype=np.bool_)
+        advance_positions(
+            points[:size],
+            points[:size],
+            points[:size],
+            np.full(size, 0.25),
+            np.full(size, 0.25),
+            np.ones(size),
+            ids[:size],
+            active,
+            ~active,
+            obstacles,
+            0,
+            neighbor_rows=rows,
+        )
         assert rows.counts[0] == 3
         np.testing.assert_array_equal(rows.ids[0, :3], [0, 1, 2])
         np.testing.assert_array_equal(rows.geometry[0, 2], [1, -1, 0, 1])
@@ -58,11 +74,49 @@ def test_dense_contact_rows_include_boundary_and_coincident_pairs_after_reuse() 
         assert rows.geometry[0, 1, 3] == 0
 
 
+def test_recycled_contact_arrays_match_fresh_solves_after_a_crowd_disperses() -> None:
+    workspace = ContactScratch()
+    obstacles = np.zeros((24, 24), dtype=np.bool_)
+
+    def solve(
+        n: int, spacing: float, scratch: ContactScratch | None
+    ) -> tuple[FloatArray, BoolArray, int]:
+        ids = np.arange(n, dtype=np.int64)
+        positions = np.column_stack((3.0 + ids * spacing, np.full(n, 4.0)))
+        targets = positions.copy()
+        targets[0, 0] += 2
+        active = ids == 0
+        return advance_positions(
+            positions,
+            targets,
+            targets,
+            np.full(n, 0.4),
+            np.full(n, 0.3),
+            np.ones(n),
+            ids,
+            active,
+            ~active,
+            obstacles,
+            0,
+            workspace=scratch,
+        )
+
+    for count, spacing in ((4, 0.81), (8, 0.81), (3, 2.0), (8, 1.0)):
+        actual = solve(count, spacing, workspace)
+        expected = solve(count, spacing, None)
+        np.testing.assert_array_equal(actual[0], expected[0])
+        np.testing.assert_array_equal(actual[1], expected[1])
+        assert actual[2] == expected[2]
+
+
 def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None:
     count = DENSE_QUERY_MIN_ROWS
     ids = np.arange(count, dtype=np.int64)
     positions = np.column_stack((10.0 + ids % 32 * 1.5, 10.0 + ids // 32 * 1.5))
     positions[:36] = (5.0, 5.0)
+    # A driven body hits a passive chain in a cached row. Its correction
+    # requires a second sweep, alongside the overfull coincident rows.
+    positions[36:40] = [(8, 6), (8.76, 6), (9.52, 6), (10.28, 6)]
     targets = positions.copy()
     active = ids % 3 == 0
     targets[active, 0] += 4.0
@@ -74,8 +128,6 @@ def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None
     assert cache.prepare(positions[:6], radii[:6], speeds[:6], obstacles) is None
     cached = cache.prepare(positions, radii, speeds, obstacles)
     assert cached is not None
-    assert np.all(cached.counts[:36] == -1)
-    assert np.all(cached.counts[36:] > 0)
 
     def advance(rows: ContactNeighborRows | None) -> tuple[FloatArray, BoolArray, int, IntArray]:
         work = np.zeros(4, dtype=np.int64)
@@ -96,8 +148,83 @@ def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None
         )
         return result, pressure, checks, work
 
-    for expected, actual in zip(advance(None), advance(cached), strict=True):
-        np.testing.assert_array_equal(actual, expected)
+    reference, reference_pressure, checks, work = advance(None)
+    result, pressure, cached_checks, cached_work = advance(cached)
+    assert np.all(cached.counts[:36] == -1)
+    assert np.all(cached.counts[36:] > 0)
+    np.testing.assert_array_equal(result, reference)
+    np.testing.assert_array_equal(pressure, reference_pressure)
+    assert pressure[37]
+    assert cached_work[0] < work[0]
+    assert cached_checks <= checks
+    np.testing.assert_array_equal(cached_work[[1, 3]], work[[1, 3]])
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_resting_ranks_relay_contact_in_either_sweep_order(reverse: bool) -> None:
+    ids = np.arange(DENSE_QUERY_MIN_ROWS, dtype=np.int64)
+    positions = np.column_stack((4.0 + ids % 32 * 0.82, 4.0 + ids // 32 * 0.82))
+    active = ids % 32 == 0
+    targets = positions.copy()
+    targets[active, 0] += 4
+    obstacles = np.zeros((40, 40), dtype=np.bool_)
+    radii, speeds = np.full(len(ids), 0.4), np.full(len(ids), 0.35)
+    order = ids[::-1].copy() if reverse else ids
+    args = (
+        positions,
+        targets,
+        targets,
+        radii,
+        speeds,
+        np.ones(len(ids)),
+        order,
+        active,
+        ~active,
+        obstacles,
+        0,
+    )
+    rows = ContactNeighborWorkspace().prepare(positions, radii, speeds, obstacles)
+    assert rows is not None
+    expected, pressure, _ = advance_positions(*args)
+    result, actual, _ = advance_positions(*args, neighbor_rows=rows)
+    assert pressure[1] and not pressure[-1]
+    np.testing.assert_array_equal(actual, pressure)
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_dense_screen_matches_full_sweeps_with_mixed_caps_and_changing_order() -> None:
+    rng = np.random.default_rng(892)
+    count = DENSE_QUERY_MIN_ROWS
+    obstacles = np.zeros((60, 60), dtype=np.bool_)
+    obstacles[:, 0] = True
+    cache = ContactNeighborWorkspace()
+    workspace = ContactScratch()
+    for axis in (0, 1):
+        positions = rng.uniform(2.0, 40.0, (count, 2))
+        speeds = rng.uniform(0.1, 0.65, count)
+        radii = rng.uniform(0.22, 0.48, count)
+        active = rng.random(count) < 0.5
+        targets = positions.copy()
+        targets[active, axis] += 5.0
+        args = (
+            positions,
+            targets,
+            targets,
+            radii,
+            speeds,
+            rng.uniform(1.0, 5.0, count),
+            rng.permutation(count).astype(np.int64),
+            active,
+            ~active,
+            obstacles,
+            axis,
+        )
+        expected = advance_positions(*args)
+        rows = cache.prepare(positions, radii, speeds, obstacles)
+        assert rows is not None
+        actual = advance_positions(*args, neighbor_rows=rows, workspace=workspace)
+        np.testing.assert_array_equal(actual[0], expected[0])
+        np.testing.assert_array_equal(actual[1], expected[1])
 
 
 def test_return_request_finds_conflict_across_unticketed_goals_and_skips_distant_regions() -> None:

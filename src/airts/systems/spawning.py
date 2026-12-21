@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import floor
 from typing import TYPE_CHECKING
 
 from airts.contracts.spatial import Point
@@ -20,31 +19,19 @@ _RADII = {kind: collision_radius(kind) for kind in EntityKind if kind.profile.mo
 _MAX_MOBILE_RADIUS = max(_RADII.values())
 
 
-@lru_cache(maxsize=1024)
-def _neighborhoods(
-    cells: tuple[Cell, ...], reach: float
-) -> tuple[tuple[Cell, tuple[Cell, ...]], ...]:
-    # Only geometry is immutable. Out-of-map cells have no occupants.
-    choices = []
-    for cell in cells:
-        x, y = cell[0] + 0.5, cell[1] + 0.5
-        neighbors = tuple(
-            (bx, by)
-            for by in range(floor(y - reach), floor(y + reach) + 1)
-            for bx in range(floor(x - reach), floor(x + reach) + 1)
-        )
-        choices.append((cell, neighbors))
-    return tuple(choices)
-
-
 def _check_exits(
     simulation: Simulation, cells: tuple[Cell, ...], kind: EntityKind, *, first_only: bool
 ) -> tuple[Cell | None, list[Entity]]:
     radius = collision_radius(kind)
-    choices = _neighborhoods(cells, radius + _MAX_MOBILE_RADIUS)
     obstacles = simulation._routes.obstacle_mask(simulation._building_cells())
     selected, blockers, checks = simulation.occupancy.spawn_blockers(
-        simulation.entities, _RADII, choices, obstacles, radius, first_only
+        simulation.entities,
+        _RADII,
+        cells,
+        obstacles,
+        radius,
+        radius + _MAX_MOBILE_RADIUS,
+        first_only,
     )
     simulation._collision_pair_check_count += checks
     return selected, blockers

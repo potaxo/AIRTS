@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 from math import floor, hypot
 from typing import TYPE_CHECKING
 
+import airts._native as _native
 from airts.contracts.automations import (
     AUTO_REPAIR_HEALTH_THRESHOLD,
     Automation,
+    AutomationKind,
     AutomationStatus,
     DefendParameters,
     PatrolParameters,
@@ -47,7 +49,7 @@ PATROL_STALL_TICKS = 12
 class AutomationQueries:
     """Derived queries shared only within one position-stable automation pass."""
 
-    enemy_indexes: dict[str, SpatialIndex] = field(default_factory=dict)
+    enemy_indexes: dict[str, SpatialIndex | None] = field(default_factory=dict)
     patrol_enemies: dict[str, dict[str, Point]] = field(default_factory=dict)
     damaged_buildings: dict[str, dict[str, Point]] = field(default_factory=dict)
     source_indexes: dict[tuple[str, bool], SpatialIndex] = field(default_factory=dict)
@@ -72,26 +74,11 @@ class AutomationQueries:
         cached = self.patrol_indexes.get(key)
         if cached is not None:
             return cached
-        snapshots = self.damaged_buildings if repair else self.patrol_enemies
-        points = snapshots.get(owner)
-        if points is None:
-            points = {
-                key: entity.selection_position
-                for key, entity in simulation.entities.items()
-                if (
-                    entity.owner_id == owner
-                    and entity.category is EntityCategory.BUILDING
-                    and entity.is_complete
-                    and entity.health < entity.kind.profile.max_health
-                    if repair
-                    else simulation.are_hostile(entity.owner_id, owner)
-                )
-            }
-            snapshots[owner] = points
-            self.source_indexes[owner, repair] = SpatialIndex(points)
         if isinstance(target, PointTarget):
             center = target.point
             radius = target.radius
+            left, right = center.x - radius, center.x + radius
+            top, bottom = center.y - radius, center.y + radius
         else:
             left = min(point.x for point in target.points)
             right = max(point.x for point in target.points)
@@ -99,11 +86,39 @@ class AutomationQueries:
             bottom = max(point.y for point in target.points)
             center = Point((left + right) / 2, (top + bottom) / 2)
             radius = hypot(right - left, bottom - top) / 2
-        # The enclosing disk is conservative for filled polygons and route segments.
-        # Keep the exact geometry test and a small outward rounding allowance.
-        candidates = self.source_indexes[owner, repair].nearby(
-            center, radius + simulation.PATROL_PURSUIT_RADIUS + 1e-9
-        )
+        margin = simulation.PATROL_PURSUIT_RADIUS + 1e-9
+        snapshots = self.damaged_buildings if repair else self.patrol_enemies
+        points = snapshots.get(owner)
+        if points is None:
+            # The center of a building is in its occupied footprint. A narrow
+            # route should not require indexing the entire opposing army.
+            bounds = (
+                floor(left - margin),
+                floor(top - margin),
+                floor(right + margin) + 1,
+                floor(bottom + margin) + 1,
+            )
+            local = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) < len(simulation.entities)
+            keys = (
+                simulation.occupancy.occupants_in(*bounds) if local else simulation.entities.keys()
+            )
+            points = {}
+            for unit_id in keys:
+                entity = simulation.entities[unit_id]
+                if (
+                    entity.owner_id == owner
+                    and entity.category is EntityCategory.BUILDING
+                    and entity.is_complete
+                    and entity.health < entity.kind.profile.max_health
+                    if repair
+                    else simulation.are_hostile(entity.owner_id, owner)
+                ):
+                    points[unit_id] = entity.selection_position
+            if not local:
+                snapshots[owner] = points
+                self.source_indexes[owner, repair] = SpatialIndex(points)
+        source = self.source_indexes.get((owner, repair))
+        candidates = source.nearby(center, radius + margin) if source is not None else points.keys()
         eligible = {
             key: points[key]
             for key in candidates
@@ -121,7 +136,15 @@ def scheduled_entity_ids(simulation: Simulation, automation: Automation) -> tupl
     if not entity_ids:
         return ()
     stable_offset = sum(ord(character) for character in automation.automation_id)
-    offset = (simulation.tick + stable_offset) % len(entity_ids)
+    turn = simulation.tick
+    if (
+        automation.kind is AutomationKind.PATROL
+        and len(entity_ids) > simulation.AUTOMATION_ROUTE_BUDGET
+    ):
+        # Advance a dispatch batch per tick, shifting by one after each rotation.
+        stride = simulation.AUTOMATION_ROUTE_BUDGET
+        turn = turn * stride + turn * stride // len(entity_ids)
+    offset = (turn + stable_offset) % len(entity_ids)
     return tuple(entity_ids[offset:] + entity_ids[:offset])
 
 
@@ -179,7 +202,7 @@ def drive_reinforcement(simulation: Simulation, automation: Automation) -> None:
     if transferred and isinstance(target.parameters, PatrolParameters):
         target.parameters.waypoint_indices.update(
             automation_runtime.initial_patrol_indices(
-                simulation, target.parameters, tuple(transferred)
+                simulation, target.parameters, tuple(transferred), group_size=len(target.entity_ids)
             )
         )
     if len(target.entity_ids) >= parameters.minimum_units:
@@ -392,15 +415,24 @@ def drive_patrol(
     queries: AutomationQueries,
 ) -> None:
     parameters = _patrol_parameters(automation)
-    ordered = sorted(automation.entity_ids)
-    radius = max(collision_radius(simulation.entities[key].kind) for key in ordered)
-    _, enemy_index = queries.patrol_index(simulation, automation.owner_id, parameters.target)
-    enemies = queries.patrol_enemies[automation.owner_id]
-    responding = tuple(
-        key
-        for key in ordered
-        if simulation.entities[key].kind.profile.attack_damage > 0
-        and not simulation.entities[key].pursue_target
+    eligible, enemy_index = queries.patrol_index(simulation, automation.owner_id, parameters.target)
+    radius, ordered = _native.patrol_roster(
+        simulation.entities,
+        automation.entity_ids,
+        {kind: collision_radius(kind) for kind in EntityKind},
+        frozenset(kind for kind in EntityKind if kind.profile.can_repair),
+        UnitState.PATROLLING,
+        bool(eligible),
+    )
+    responding = (
+        tuple(
+            key
+            for key in ordered
+            if simulation.entities[key].kind.profile.attack_damage > 0
+            and not simulation.entities[key].pursue_target
+        )
+        if eligible
+        else ()
     )
     targets = dict(
         zip(
@@ -424,18 +456,22 @@ def drive_patrol(
             simulation, automation.owner_id, parameters.target, repair=True
         )
     else:
-        damaged, repair_index = {}, SpatialIndex({})
-    repair_targets = dict(
-        zip(
-            builders,
-            repair_index.nearest_many(
-                tuple(
-                    (simulation.entities[key].position, simulation.entities[key].vision_range)
-                    for key in builders
-                )
-            ),
-            strict=True,
+        damaged, repair_index = {}, None
+    repair_targets = (
+        dict(
+            zip(
+                builders,
+                repair_index.nearest_many(
+                    tuple(
+                        (simulation.entities[key].position, simulation.entities[key].vision_range)
+                        for key in builders
+                    )
+                ),
+                strict=True,
+            )
         )
+        if repair_index is not None
+        else {}
     )
     # Responses must run for every member, even after the routing budget is exhausted.
     for key in ordered:
@@ -467,12 +503,7 @@ def drive_patrol(
         elif entity.kind.profile.attack_damage > 0:
             current = simulation.entities.get(entity.attack_target_id or "")
             if entity.pursue_target:
-                if (
-                    current is not None
-                    and current.entity_id in enemies
-                    and distance_to_target(current.selection_position, parameters.target)
-                    <= simulation.PATROL_PURSUIT_RADIUS
-                ):
+                if current is not None and current.entity_id in eligible:
                     continue
                 entity.pursue_target = False
                 entity.attack_target_id = None
@@ -504,11 +535,24 @@ def drive_patrol(
                 continue
         entity.state = UnitState.PATROLLING
     waypoints = parameters.waypoints
-    areas = parameters.arrival_areas(radius, len(ordered), simulation.game_map)
+    areas = parameters.arrival_areas(radius, len(automation.entity_ids), simulation.game_map)
     waypoint_count = len(waypoints)
+    lanes = parameters.uses_lanes(len(automation.entity_ids))
     blocked = simulation._building_cells()
     allowance = simulation._routes.automation_allowance(simulation.AUTOMATION_ROUTE_BUDGET)
-    for key in scheduled_entity_ids(simulation, automation):
+    scheduled = scheduled_entity_ids(simulation, automation)
+    pending: list[str] | tuple[str, ...] = scheduled
+    arrivals: set[str] = set()
+    if lanes:
+        pending, arrivals = _native.patrol_turns(
+            simulation.entities,
+            scheduled,
+            waypoints,
+            parameters.waypoint_indices,
+            areas[0].radius,
+            PATROL_STALL_TICKS,
+        )
+    for key in pending:
         if simulation.assignments.get(key) != automation.automation_id:
             continue
         entity = simulation.entities[key]
@@ -522,13 +566,17 @@ def drive_patrol(
             area = areas[previous_index]
             distance = entity.position.distance_to(waypoints[previous_index])
             approach = area.approach
-            if distance <= area.radius + 1e-9 and (
-                approach is None
-                or approach.contains(entity.position)
-                or (
-                    not parameters.follows_rectangle_corners
-                    and entity.move_target is not None
-                    and not approach.contains(entity.move_target)
+            if key in arrivals or (
+                not lanes
+                and distance <= area.radius + 1e-9
+                and (
+                    approach is None
+                    or approach.contains(entity.position)
+                    or (
+                        not parameters.follows_rectangle_corners
+                        and entity.move_target is not None
+                        and not approach.contains(entity.move_target)
+                    )
                 )
             ):
                 entity.path.clear()
@@ -542,9 +590,16 @@ def drive_patrol(
                     position=[entity.position.x, entity.position.y],
                 )
             elif entity.no_progress_ticks >= PATROL_STALL_TICKS:
+                # Overlapping corner disks can cover the whole loop. Skip only
+                # near the assigned lane end, or a queue can rotate in place.
                 crowded = (
                     waypoint_count > 1
                     and distance <= 2 * area.radius
+                    and (
+                        not lanes
+                        or entity.move_target is None
+                        or entity.position.distance_to(entity.move_target) <= area.radius * 0.9
+                    )
                     and _patrol_approach_is_crowded(simulation, entity)
                 )
                 recovery_due = (
@@ -583,6 +638,7 @@ def drive_patrol(
                 areas[waypoint_index],
                 radius,
                 blocked,
+                lanes=lanes,
             )
         except PathfindingError as error:
             automation_lifecycle.transition(
@@ -622,15 +678,15 @@ def drive_defend(
         if parameters.gathering_point
         else simulation.AUTOMATION_ROUTE_BUDGET
     )
-    station_distances = {
-        key: simulation.entities[key].position.distance_to(parameters.stations[key])
-        for key in automation.entity_ids
-        if simulation.assignments.get(key) == automation.automation_id
-    }
-    responding = tuple(
-        key
-        for key, distance in station_distances.items()
-        if distance <= simulation.DEFEND_RESPONSE_RADIUS
+    responding, hits, pending = _native.defense_rows(
+        simulation.entities,
+        simulation.assignments,
+        automation.entity_ids,
+        automation.automation_id,
+        parameters.stations,
+        UnitState.DEFENDING,
+        simulation.DEFEND_RESPONSE_RADIUS,
+        simulation.DEFEND_STATION_TOLERANCE,
     )
     enemy_ids: dict[str, str | None] = {}
     if responding:
@@ -640,7 +696,7 @@ def drive_defend(
         radius = simulation.DEFEND_RESPONSE_RADIUS
         stations = [parameters.stations[key] for key in responding]
         enemy_index = queries.enemy_indexes.get(owner)
-        if enemy_index is None:
+        if owner not in queries.enemy_indexes:
             left = floor(min(p.x for p in stations) - radius)
             right = floor(max(p.x for p in stations) + radius) + 1
             top = floor(min(p.y for p in stations) - radius)
@@ -651,25 +707,25 @@ def drive_defend(
                 if local
                 else simulation.entities.keys()
             )
-            enemy_index = SpatialIndex(
-                {
-                    key: e.position
-                    for key in candidates
-                    if simulation.are_hostile((e := simulation.entities[key]).owner_id, owner)
-                }
-            )
+            enemies = {
+                key: e.position
+                for key in candidates
+                if simulation.are_hostile((e := simulation.entities[key]).owner_id, owner)
+            }
+            enemy_index = SpatialIndex(enemies) if enemies else None
             if not local:
                 queries.enemy_indexes[owner] = enemy_index
-        enemy_ids.update(
-            zip(
-                responding,
-                enemy_index.nearest_many(tuple((p, radius) for p in stations)),
-                strict=True,
+        if enemy_index is not None:
+            enemy_ids.update(
+                zip(
+                    responding,
+                    enemy_index.nearest_many(tuple((p, radius) for p in stations)),
+                    strict=True,
+                )
             )
-        )
         attacked = {
             e.entity_id: e.position
-            for key in station_distances
+            for key in hits
             if (e := simulation.entities[key]).last_attacker_id is not None
             and (attacker := simulation.entities.get(e.last_attacker_id)) is not None
             and simulation.are_hostile(attacker.owner_id, owner)
@@ -696,7 +752,12 @@ def drive_defend(
                 ):
                     enemy_ids[key] = None
     # Dispatch front ranks first so early arrivals do not seal off deeper stations.
-    ordered = sorted(station_distances, key=lambda key: (station_distances[key], key))
+    pending.update(key for key, enemy in enemy_ids.items() if enemy is not None)
+    station_distances = {
+        key: simulation.entities[key].position.distance_to(parameters.stations[key])
+        for key in pending
+    }
+    ordered = sorted(pending, key=lambda key: (station_distances[key], key))
     destinations: dict[str, Point] = {}
     for key in ordered:
         entity = simulation.entities[key]

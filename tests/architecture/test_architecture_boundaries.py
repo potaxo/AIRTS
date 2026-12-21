@@ -89,7 +89,7 @@ def test_runtime_module_imports_have_no_cycles() -> None:
         ): path
         for path in SOURCE.rglob("*.py")
     }
-    # The compiled module has no Python imports. Record it as a leaf so its
+    # The compiled module has no imports from airts. Record it as a leaf so its
     # callers resolve to the extension instead of to the package initializer.
     assert airts._native.__file__.endswith(tuple(EXTENSION_SUFFIXES))
     graph: dict[str, set[str]] = {airts._native.__name__: set()}

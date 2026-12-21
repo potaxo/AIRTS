@@ -16,6 +16,7 @@ from time import perf_counter
 
 import pygame
 
+import airts._native as _native
 from airts.adapters.persistence import PersistenceError, capture_save, load_simulation, write_save
 from airts.contracts.automations import (
     AUTO_REPAIR_HEALTH_THRESHOLD,
@@ -66,12 +67,13 @@ from airts.contracts.spatial import (
     rectangle_region,
     simplify_freehand,
 )
+from airts.presentation.battle_compute import BattleCompute
 from airts.presentation.build_placement import BuildingLineDraft, building_line_previews
 from airts.presentation.camera import Camera
 from airts.presentation.lobby import Lobby
 from airts.presentation.metrics import PresentationMetrics, PresentationProfiler
 from airts.presentation.opengl_renderer import OpenGLRenderer, OpenGLRendererError
-from airts.presentation.palette import match_color
+from airts.presentation.palette import SITE_CORE, SITE_MIN_RADIUS, SITE_RIM, SITE_RING
 from airts.presentation.rendering import RendererBackend, SoftwareRenderer
 from airts.presentation.ui import automations, menus, saves, selection, theme
 from airts.presentation.ui.drawing import UiPainter
@@ -80,7 +82,6 @@ from airts.presentation.visuals.catalog import APPEARANCES
 from airts.presentation.visuals.facing import FacingHistory
 from airts.simulation import Simulation
 from airts.systems import construction
-from airts.systems.skirmish import owner_status
 from airts.world.entities import Entity
 from airts.world.skirmish import create_skirmish_map
 from airts.world.units.catalog import EntityKind
@@ -92,6 +93,14 @@ class InputMode(StrEnum):
     LINE = "line"
     RECTANGLE = "rectangle"
     FREEHAND = "freehand"
+
+
+MODE_KEYS = {
+    pygame.K_1: InputMode.SELECT,
+    pygame.K_2: InputMode.LINE,
+    pygame.K_3: InputMode.RECTANGLE,
+    pygame.K_4: InputMode.FREEHAND,
+}
 
 
 class AirtsApp:
@@ -137,6 +146,7 @@ class AirtsApp:
         debug_mode: bool | None = None,
     ) -> None:
         self.simulation = simulation
+        self._battle_query: BattleCompute | None = None
         self._tick_executor: ThreadPoolExecutor | None = None
         self._tick_future: Future[float] | None = None
         self._completed_tick_ms = 0.0
@@ -268,8 +278,11 @@ class AirtsApp:
             self.canvas_rect, (self.simulation.game_map.width, self.simulation.game_map.height)
         )
         if self.ui.font is not None and pygame.font.get_init():
-            self.ui.font = pygame.font.Font(None, round(24 * self.ui_scale))
-            self.ui.small_font = pygame.font.Font(None, round(19 * self.ui_scale))
+            self._set_fonts()
+
+    def _set_fonts(self) -> None:
+        self.ui.font = pygame.font.Font(None, max(22, min(30, round(26 * self.ui_scale))))
+        self.ui.small_font = pygame.font.Font(None, max(17, min(23, round(20 * self.ui_scale))))
 
     def _layout_right_panel(self) -> None:
         self.minimap.layout(self.right_panel_rect, self.simulation.game_map, self.ui_scale)
@@ -479,16 +492,18 @@ class AirtsApp:
                     ) from error
                 opengl_renderer = OpenGLRenderer.from_active_context()
                 self._tick_executor = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="airts-tick"
+                    max_workers=1, thread_name_prefix="airts-tick", initializer=_native.bind_worker
                 )
+                if opengl_renderer.supports_battle_compute:
+                    # Keep context creation and compilation out of the first large battle.
+                    self._battle_query = self._tick_executor.submit(BattleCompute).result()
                 self._scaled_display_active = False
             else:
                 screen = pygame.display.set_mode(self.window_size, self.DISPLAY_FLAGS)
                 self._scaled_display_active = bool(self.DISPLAY_FLAGS & pygame.SCALED)
             self.resize_layout(self.window_size)
-            pygame.display.set_caption("AIRTS \u2014 Phase 5")
-            self.ui.font = pygame.font.Font(None, 24)
-            self.ui.small_font = pygame.font.Font(None, 19)
+            pygame.display.set_caption("AIRTS")
+            self._set_fonts()
             clock = pygame.time.Clock()
             profiler = PresentationProfiler()
             sampled_world = self.simulation
@@ -625,7 +640,7 @@ class AirtsApp:
             if self._tick_executor is not None:
                 self._prepare_presentation_tick()
                 self._tick_future = self._tick_executor.submit(
-                    _advance_timed_tick, self.simulation, self.facing
+                    _advance_timed_tick, self.simulation, self.facing, self._battle_query
                 )
                 self._simulation_accumulator -= Simulation.TICK_SECONDS
                 self.render_alpha = 1.0
@@ -686,7 +701,12 @@ class AirtsApp:
         executor, self._tick_executor = self._tick_executor, None
         try:
             if executor is not None:
-                executor.shutdown(wait=True)
+                try:
+                    if self._battle_query is not None:
+                        executor.submit(self._battle_query.close).result()
+                finally:
+                    self._battle_query = None
+                    executor.shutdown(wait=True)
             if self._tick_future is not None:
                 self._poll_simulation_tick()
         finally:
@@ -840,14 +860,8 @@ class AirtsApp:
         if key in {pygame.K_w, pygame.K_a, pygame.K_s, pygame.K_d}:
             self._camera_keys.add(key)
             return
-        mode_keys = {
-            pygame.K_1: InputMode.SELECT,
-            pygame.K_2: InputMode.LINE,
-            pygame.K_3: InputMode.RECTANGLE,
-            pygame.K_4: InputMode.FREEHAND,
-        }
-        if key in mode_keys:
-            self.mode = mode_keys[key]
+        if key in MODE_KEYS:
+            self.mode = MODE_KEYS[key]
             self._clear_draft()
             self.notice = f"Input mode: {self.mode.value}"
         elif key == pygame.K_t:
@@ -895,6 +909,10 @@ class AirtsApp:
         if self.save_panel.open:
             if button == 1:
                 self._handle_save_click(position)
+            return
+        if self.help_open and menus.help_rect(self).collidepoint(position):
+            if button == 1:
+                self.help_open = False
             return
         if button == 3 and (self.building_line_draft is not None or self.reclaim_mode):
             self.building_line_draft = None
@@ -1730,7 +1748,11 @@ class AirtsApp:
         for rectangle, action in self._command_buttons:
             if not rectangle.collidepoint(position):
                 continue
+            if action.startswith("mode:"):
+                self._handle_key(int(action.partition(":")[2]))
+                return
             if action == "settings":
+                self.help_open = False
                 self.settings_open = not self.settings_open
                 self.developer_settings_open = False
                 return
@@ -2147,20 +2169,29 @@ class AirtsApp:
             self._software_cache_pending = True
 
     def _draw_interface(self, screen: pygame.Surface, *, gpu_contacts: bool = False) -> None:
+        if self.lobby is not None:
+            self.lobby.draw(self, screen)
+            if self.save_panel.open:
+                saves.draw(self, screen)
+            return
         self._draw_command_bar(screen)
         automations.draw_panel(self, screen)
-        theme.frame(screen, self.right_panel_rect, theme.PANEL)
+        overview = self.right_panel_rect.copy()
+        overview.bottom = self.selection_panel_rect.top
+        theme.frame(screen, overview, theme.TRACK)
+        theme.brackets(screen, self.minimap.panel.inflate(10, 10), theme.CYAN, 12)
         selection.draw_selection(self, screen)
         if self.simulation.game_map.match_slots:
             self._draw_match_status(screen)
-        self.minimap.draw(self, screen, contacts=not gpu_contacts)
+        # GPU contacts are suppressed while menus overlap the sidebar.
+        self.minimap.draw(
+            self, screen, contacts=not gpu_contacts or self.help_open or self.settings_open
+        )
         automations.draw_details(self, screen)
         if self.settings_open:
             menus.draw_settings(self, screen)
         if self.help_open:
             menus.draw_help(self, screen)
-        if self.lobby is not None:
-            self.lobby.draw(self, screen)
         if self.save_panel.open:
             saves.draw(self, screen)
 
@@ -2192,31 +2223,15 @@ class AirtsApp:
     ) -> None:
         """Refresh selected overlay rectangles without rebuilding the native canvas."""
 
-        refresh_canvas = any(region.colliderect(self.canvas_rect) for region in regions)
         refresh_left = any(region.colliderect(self.left_panel_rect) for region in regions)
         refresh_right = any(region.colliderect(self.selection_panel_rect) for region in regions)
         refresh_minimap = any(region.colliderect(self.minimap.panel) for region in regions)
         refresh_commands = any(region.colliderect(self.command_bar_rect) for region in regions)
-        if refresh_canvas:
-            for region in regions:
-                canvas_region = region.clip(self.canvas_rect)
-                if canvas_region.width and canvas_region.height:
-                    screen.fill((0, 0, 0, 0), canvas_region)
         self._prune_removed_entities()
         self._frame_selected_entities = tuple(
             self.simulation.entities[entity_id] for entity_id in self.selected_entities
         )
         try:
-            if refresh_canvas:
-                previous_clip = screen.get_clip()
-                for region in regions:
-                    canvas_region = region.clip(self.canvas_rect)
-                    if not canvas_region.width or not canvas_region.height:
-                        continue
-                    screen.set_clip(canvas_region)
-                    if self.simulation.game_map.match_slots and not refresh_commands:
-                        self._draw_match_status(screen)
-                screen.set_clip(previous_clip)
             if refresh_minimap and not refresh_commands:
                 self.minimap.draw(self, screen, contacts=False)
             if refresh_commands:
@@ -2318,7 +2333,7 @@ class AirtsApp:
             or self.save_panel.open
             or self.settings_open
             or self.help_open
-            or previous[-2] != current[-2]
+            or previous[-3] != current[-3]
         ):
             return None
         changed = {
@@ -2361,12 +2376,9 @@ class AirtsApp:
             )
             regions.append(pygame.Rect(panel.x, panel.y, panel.width, height))
         if 6 in changed:
-            bar = self.command_bar_rect
-            regions.append(pygame.Rect(bar.x, bar.y, bar.width, min(78, bar.height)))
-        if 1 in changed and self.simulation.game_map.match_slots:
-            regions.append(
-                pygame.Rect(self.canvas_rect.x, self.canvas_rect.y, self.canvas_rect.width, 96)
-            )
+            regions.append(self.command_bar_rect.copy())
+        if changed & {1, 2} and self.simulation.game_map.match_slots:
+            regions.append(automations.roster_rect(self))
         return tuple(regions)
 
     def _opengl_dynamic_overlay_regions(self) -> tuple[pygame.Rect, ...]:
@@ -2378,7 +2390,7 @@ class AirtsApp:
         bottom = max(
             self.automation_panel.content_bottom,
             self.automation_panel.list_top
-            + min(count, self.automation_panel.visible_rows) * row_height
+            + max(1, min(count, self.automation_panel.visible_rows)) * row_height
             + 8,
         )
         if (
@@ -2496,42 +2508,23 @@ class AirtsApp:
     def _draw_resource_sites(self, screen: pygame.Surface) -> None:
         for site in self.simulation.game_map.resource_sites or ():
             center = self.screen_point(Point(site.x + 1, site.y + 1))
-            pygame.draw.circle(screen, (244, 63, 66), center, max(3, round(self.tile_size)), 2)
+            radius = max(SITE_MIN_RADIUS, round(self.tile_size))
+            pygame.draw.circle(screen, SITE_RIM, center, radius, 3)
+            pygame.draw.circle(screen, SITE_RING, center, radius, 2)
+            pygame.draw.circle(screen, SITE_CORE, center, 2)
 
     def _draw_match_status(self, screen: pygame.Surface) -> None:
-        x, y = self.canvas_rect.x + 12, 12
-        slots = self.simulation.game_map.match_slots
-        labels = [
-            f"{slot.owner_id} | Team {slot.team} | {owner_status(self.simulation, slot.owner_id)}"
-            for slot in slots
-        ]
-        if self.ui.small_font is None:
-            raise RuntimeError("font not initialized")
-        width = min(
-            self.canvas_rect.width - 16,
-            max(self.ui.small_font.size(label)[0] for label in labels) + 26,
-        )
-        theme.frame(screen, pygame.Rect(x - 6, y - 6, width, len(slots) * 20 + 10), theme.PANEL)
-        for slot, text in zip(slots, labels, strict=True):
-            pygame.draw.rect(
-                screen, match_color(self.simulation.game_map, slot.owner_id), (x, y + 3, 3, 12)
-            )
-            self.ui.small_text(screen, text, (x + 10, y), theme.TEXT)
-            y += 20
         result = self.simulation.match_result
         if result is not None:
             label = "Draw" if result == 0 else f"Team {result} wins!"
-            rectangle = pygame.Rect(
-                self.canvas_rect.centerx - 130, self.canvas_rect.centery - 40, 260, 80
-            )
+            rectangle = pygame.Rect(0, 0, 304, 108)
+            rectangle.center = self.canvas_rect.center
             theme.panel(screen, rectangle)
-            self.ui.text(screen, label, (rectangle.x + 20, rectangle.y + 16), theme.SUCCESS)
-            self.ui.small_text(
-                screen,
-                "F2: return to opening setup",
-                (rectangle.x + 20, rectangle.y + 48),
-                theme.MUTED,
-            )
+            x, y = rectangle.x + 18, rectangle.y
+            theme.insignia(screen, x, y + 10)
+            self.ui.small_text(screen, "MATCH COMPLETE", (x + 32, y + 11), theme.ACCENT)
+            self.ui.text(screen, label, (x, y + 47), theme.TEXT)
+            self.ui.small_text(screen, "F2   Return to opening setup", (x, y + 78), theme.MUTED)
 
     def _draw_assembly_glows(self, screen: pygame.Surface) -> None:
         gathering_automations = tuple(
@@ -2696,39 +2689,84 @@ class AirtsApp:
         if self.ui.small_font is None:
             return
         bar = self.command_bar_rect
-        theme.panel(screen, bar)
+        theme.frame(screen, bar, theme.PANEL)
         actions: list[tuple[str, str]] = []
         selected = self._selected_entities_for_draw()
-        if selected and all(
-            entity.owner_id == "player" and entity.is_movable for entity in selected
-        ):
+        formation_members = [e for e in selected if e.owner_id == "player" and e.is_movable]
+        if selected and len(formation_members) == len(selected):
             actions.extend([("stop", "Stop"), ("hold", "Hold")])
             if self.active_target is not None:
                 actions.extend([("patrol", "Patrol"), ("defend", "Defend")])
-        formation_members = [e for e in selected if e.owner_id == "player" and e.is_movable]
         formation_enabled = any(e.formation_group is not None for e in formation_members)
         if formation_members:
             actions.append(("formation", f"Keep formation: {'ON' if formation_enabled else 'OFF'}"))
-        factories = [
-            entity
-            for entity in selected
-            if entity.owner_id == "player" and entity.kind is EntityKind.FACTORY
-        ]
-        if factories and isinstance(self.active_target, PolygonRegion | PolylineTarget):
+        if isinstance(self.active_target, PolygonRegion | PolylineTarget) and any(
+            entity.owner_id == "player" and entity.kind is EntityKind.FACTORY for entity in selected
+        ):
             actions.append(("produce", "Produce + Defend"))
         if len(self.selected_routes | self.selected_regions) == 1:
             actions.append(("delete", "Delete route/region"))
-        actions.append(("settings", "Settings"))
         self._command_buttons.clear()
-        x = bar.x + 14
-        y = bar.y + 38
-        for action, label in actions:
-            width = max(78, len(label) * 9 + 18)
-            rectangle = pygame.Rect(x, y, width, 30)
-            active = action == "formation" and formation_enabled
-            self.ui.button(screen, rectangle, label, active=active)
+        gap = 5
+        inner = bar.inflate(-20, -14)
+        compact = bar.width < 540
+        settings_width = min(max(68, inner.width // 4), round(106 * self.ui_scale))
+        tool_width = min(round(128 * self.ui_scale), (inner.width - settings_width - 4 * gap) // 4)
+        tool_height = inner.height // 2 - 3
+        for i, (key, mode) in enumerate(MODE_KEYS.items()):
+            tool = pygame.Rect(inner.x + i * (tool_width + gap), inner.y, tool_width, tool_height)
+            label = mode.value.title()
+            if not compact:
+                label = f"{i + 1}  {label}"
+            elif tool_width < self.ui.small_font.size(label)[0] + 10:
+                label = str(i + 1)
+            self.ui.button(screen, tool, label, active=self.mode is mode)
+            self._command_buttons.append((tool, f"mode:{key}"))
+        settings = pygame.Rect(inner.right - settings_width, inner.y, settings_width, tool_height)
+        self.ui.button(screen, settings, "Settings", active=self.settings_open)
+        self._command_buttons.append((settings, "settings"))
+        y = inner.y + tool_height + 6
+        if not actions:
+            hint = (
+                "Wheel   Zoom      /      WASD   Pan      /      Space   Pause"
+                if not compact
+                else "Wheel   Zoom    /    WASD   Pan"
+            )
+            self.ui.small_text(
+                screen,
+                self.ui.fit_small_text(hint, inner.width),
+                (inner.x + 3, y + (tool_height - self.ui.small_font.get_height()) // 2),
+                theme.MUTED,
+            )
+            return
+        available = inner.width - gap * (len(actions) - 1)
+        if compact:
+            short = {
+                "formation": "Form ON" if formation_enabled else "Form OFF",
+                "delete": "Delete",
+                "produce": "Deploy",
+            }
+            actions = [(action, short.get(action, label)) for action, label in actions]
+        if sum(self.ui.small_font.size(label)[0] + 10 for _, label in actions) > available:
+            shortcuts = {
+                "stop": "X",
+                "hold": "H",
+                "patrol": "T",
+                "defend": "Y",
+                "delete": "Del",
+                "produce": "P",
+            }
+            actions = [(action, shortcuts.get(action, label)) for action, label in actions]
+        widths = [self.ui.small_font.size(label)[0] + 10 for _, label in actions]
+        padding = max(0, min(24, (available - sum(widths)) // len(actions)))
+        x = inner.x
+        for (action, label), width in zip(actions, widths, strict=True):
+            rectangle = pygame.Rect(x, y, width + padding, tool_height)
+            self.ui.button(
+                screen, rectangle, label, active=action == "formation" and formation_enabled
+            )
             self._command_buttons.append((rectangle, action))
-            x += width + 9
+            x = rectangle.right + gap
 
     def _map_point(self, position: tuple[int, int]) -> Point:
         origin, tile = (
@@ -2759,9 +2797,14 @@ class AirtsApp:
         self.reclaim_mode = False
 
 
-def _advance_timed_tick(simulation: Simulation, facing: FacingHistory) -> float:
+def _advance_timed_tick(
+    simulation: Simulation, facing: FacingHistory, query: BattleCompute | None
+) -> float:
     started = perf_counter()
-    simulation.advance()
+    if query is None:
+        simulation.advance()
+    else:
+        simulation.advance(battle_query=query)
     simulation_ms = (perf_counter() - started) * 1000.0
     # Cached OpenGL frames only read uploaded endpoints while this worker owns
     # the world. Finish the next visual headings before publishing it.

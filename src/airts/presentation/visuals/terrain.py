@@ -15,18 +15,19 @@ from airts.world.map import GameMap, Terrain
 DETAIL_SIDE = 8
 DETAIL_MIN_TILE = 8
 VARIANTS = 17
-GRID_COLOR = (55, 67, 49)
-SHORE_COLOR = (109, 116, 81)
+GRID_OPACITY = 0.15
+SHORE_COLOR = (130, 153, 121)
+SHALLOWS = (58, 120, 139)
 
-# These expressions use only nonnegative integer arithmetic. The software author
-# and GLSL use the same expressions, including the unmodified central reference.
+# The two zoom bands share a set of 8x8 stamps. The distant band paints
+# one sample per world cell, the near band a complete stamp per cell.
 _PATTERNS = {
-    Terrain.GRASS: "((x*3+y*5+v)%17 == 0 ? 7 : ((x*3+y*5+v)%17 == 1 ? -5 : 0))",
-    Terrain.ROAD: "((x*7+y*3+v)%19 == 0 ? 5 : ((x*7+y*3+v)%19 == 1 ? -4 : 0))",
-    Terrain.FOREST: "((x+2*(y/2)+v)%7 < 2 ? -9 : ((x+y+v)%11 == 0 ? 5 : 0))",
-    Terrain.WATER: "(y%4 == 0 && (x+v)%8 < 4 ? 9 : (y%4 == 1 && (x+v)%8 < 4 ? -5 : 0))",
-    Terrain.ROCK: "((x*7+y*3+v)%13 < 2 ? -9 : ((x*7+y*3+v)%13 == 2 ? 7 : 0))",
-    Terrain.BRIDGE: "(y%4 == 0 ? -15 : (y%4 == 1 ? 6 : 0))",
+    Terrain.GRASS: "(grain == 0 ? 9 : grain == 1 ? -7 : (x + 2*y + v)%11 < 5 ? 3 : -2)",
+    Terrain.ROAD: "(grain < 2 ? 7 : grain == 3 ? -10 : y%5 == 1 ? -4 : 0)",
+    Terrain.FOREST: "(crown <= 2 ? 23 : crown <= 4 ? 10 : crown <= 6 ? -5 : -15)",
+    Terrain.WATER: "(y%4 == 0 && (x+v)%8 < 4 ? 15 : y%4 == 1 && (x+v)%8 < 4 ? -6 : 0)",
+    Terrain.ROCK: "(crown <= 2 ? 22 : crown <= 5 ? 6 : grain < 5 ? -22 : -11)",
+    Terrain.BRIDGE: "(x%4 == 0 ? -21 : x%4 == 1 ? 8 : y%8 == 0 ? -9 : 0)",
 }
 
 
@@ -34,34 +35,35 @@ def detail_offset(terrain: Terrain, x: int, y: int, variant: int) -> int:
     """Small material-specific marks; central pixels preserve the palette reference."""
     if 3 <= x <= 4 and 3 <= y <= 4:
         return 0
+    grain = (x * 3 + y * 5 + variant) % 17
+    crown = abs((x + variant) % 8 - 3) + abs((y + variant // 2) % 8 - 3)
     match terrain:
         case Terrain.GRASS:
-            grain = (x * 3 + y * 5 + variant) % 17
-            return 7 if grain == 0 else -5 if grain == 1 else 0
-        case Terrain.ROAD:
-            grain = (x * 7 + y * 3 + variant) % 19
-            return 5 if grain == 0 else -4 if grain == 1 else 0
-        case Terrain.FOREST:
-            return (
-                -9
-                if (x + 2 * (y // 2) + variant) % 7 < 2
-                else 5
-                if (x + y + variant) % 11 == 0
-                else 0
-            )
-        case Terrain.WATER:
             return (
                 9
+                if grain == 0
+                else -7
+                if grain == 1
+                else 3
+                if (x + 2 * y + variant) % 11 < 5
+                else -2
+            )
+        case Terrain.ROAD:
+            return 7 if grain < 2 else -10 if grain == 3 else -4 if y % 5 == 1 else 0
+        case Terrain.FOREST:
+            return 23 if crown <= 2 else 10 if crown <= 4 else -5 if crown <= 6 else -15
+        case Terrain.WATER:
+            return (
+                15
                 if y % 4 == 0 and (x + variant) % 8 < 4
-                else -5
+                else -6
                 if y % 4 == 1 and (x + variant) % 8 < 4
                 else 0
             )
         case Terrain.ROCK:
-            grain = (x * 7 + y * 3 + variant) % 13
-            return -9 if grain < 2 else 7 if grain == 2 else 0
+            return 22 if crown <= 2 else 6 if crown <= 5 else -22 if grain < 5 else -11
         case Terrain.BRIDGE:
-            return -15 if y % 4 == 0 else 6 if y % 4 == 1 else 0
+            return -21 if x % 4 == 0 else 8 if x % 4 == 1 else -9 if y % 8 == 0 else 0
 
 
 @lru_cache(maxsize=1)
@@ -78,13 +80,17 @@ def _tiles() -> np.ndarray:
     return tiles
 
 
-def detailed_surface(game_map: GameMap) -> pygame.Surface:
-    """Build a fixed eight-pixels-per-cell source once, independently of camera zoom."""
+def terrain_surface(game_map: GameMap, *, detailed: bool) -> pygame.Surface:
+    """Build one of the two fixed-resolution sources independently of camera zoom."""
     indices = {terrain: index for index, terrain in enumerate(Terrain)}
     cells = np.array([[indices[terrain] for terrain in row] for row in game_map.terrain])
     y, x = np.indices(cells.shape)
-    variants = (x * 3 + y * 7) % VARIANTS
-    tiles = _tiles()[cells, variants]
+    bx, by = (x, y) if detailed else (x // 8, y // 8)
+    variants = (bx * 3 + by * 7 + bx * by) % VARIANTS
+    if detailed:
+        tiles = _tiles()[cells, variants]
+    else:
+        tiles = _tiles()[cells, variants, y % 8, x % 8][:, :, None, None, :]
     water = cells == indices[Terrain.WATER]
     # A one-detail-pixel bank belongs inside water, so gameplay cells do not change.
     top = water.copy()
@@ -99,16 +105,14 @@ def detailed_surface(game_map: GameMap) -> pygame.Surface:
     right = water.copy()
     right[:, -1] = False
     right[:, :-1] &= ~water[:, 1:]
-    tiles[:, :, 0, :, :][top] = SHORE_COLOR
-    tiles[:, :, -1, :, :][bottom] = SHORE_COLOR
-    tiles[:, :, :, 0, :][left] = SHORE_COLOR
-    tiles[:, :, :, -1, :][right] = SHORE_COLOR
-    pixels = tiles.transpose(0, 2, 1, 3, 4).reshape(
-        game_map.height * DETAIL_SIDE, game_map.width * DETAIL_SIDE, 3
-    )
-    return pygame.image.frombytes(
-        pixels.tobytes(), (game_map.width * DETAIL_SIDE, game_map.height * DETAIL_SIDE), "RGB"
-    )
+    edge = SHORE_COLOR if detailed else SHALLOWS
+    tiles[:, :, 0, :, :][top] = edge
+    tiles[:, :, -1, :, :][bottom] = edge
+    tiles[:, :, :, 0, :][left] = edge
+    tiles[:, :, :, -1, :][right] = edge
+    side = DETAIL_SIDE if detailed else 1
+    pixels = tiles.transpose(0, 2, 1, 3, 4).tobytes()
+    return pygame.image.frombytes(pixels, (game_map.width * side, game_map.height * side), "RGB")
 
 
 def fragment_shader() -> str:
@@ -120,28 +124,30 @@ def fragment_shader() -> str:
     shore = ", ".join(str(channel) for channel in SHORE_COLOR)
     return (
         """
-int terrainDetail(ivec3 base, ivec2 cell, vec2 position) {
-    ivec2 p = clamp(ivec2(floor(fract(position) * 8.0)), ivec2(0), ivec2(7));
+int terrainDetail(ivec3 base, ivec2 cell, ivec2 p) {
     int x = p.x; int y = p.y;
     if (x >= 3 && x <= 4 && y >= 3 && y <= 4) return 0;
-    int v = (cell.x*3 + cell.y*7)%17;
+    int v = (cell.x*3 + cell.y*7 + cell.x*cell.y)%17;
+    int grain = (x*3+y*5+v)%17;
+    int crown = abs((x+v)%8-3) + abs((y+v/2)%8-3);
     CASES
     return 0;
 }
-vec3 terrainPixel(vec3 base, ivec2 cell, vec2 position) {
+vec3 terrainPixel(vec3 base, ivec2 cell, vec2 position, bool detailed) {
     ivec3 material = ivec3(round(base * 255.0));
+    ivec2 p = detailed ? clamp(ivec2(floor(fract(position)*8.0)),ivec2(0),ivec2(7)) : cell%8;
     if (all(equal(material, ivec3(WATER_COLOR)))) {
-        ivec2 p = clamp(ivec2(floor(fract(position) * 8.0)), ivec2(0), ivec2(7));
         bool shore = false;
-        if (p.x == 0 && cell.x > 0) shore = any(notEqual(ivec3(round(texelFetch(terrain_texture, cell-ivec2(1,0), 0).rgb*255.0)), material));
-        if (p.x == 7 && cell.x < terrain_size.x-1) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell+ivec2(1,0), 0).rgb*255.0)), material));
-        if (p.y == 0 && cell.y > 0) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell-ivec2(0,1), 0).rgb*255.0)), material));
-        if (p.y == 7 && cell.y < terrain_size.y-1) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell+ivec2(0,1), 0).rgb*255.0)), material));
-        if (shore) return vec3(SHORE_COLOR)/255.0;
+        if ((!detailed || p.x == 0) && cell.x > 0) shore = any(notEqual(ivec3(round(texelFetch(terrain_texture, cell-ivec2(1,0), 0).rgb*255.0)), material));
+        if ((!detailed || p.x == 7) && cell.x < terrain_size.x-1) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell+ivec2(1,0), 0).rgb*255.0)), material));
+        if ((!detailed || p.y == 0) && cell.y > 0) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell-ivec2(0,1), 0).rgb*255.0)), material));
+        if ((!detailed || p.y == 7) && cell.y < terrain_size.y-1) shore = shore || any(notEqual(ivec3(round(texelFetch(terrain_texture, cell+ivec2(0,1), 0).rgb*255.0)), material));
+        if (shore) return (detailed ? vec3(SHORE_COLOR) : vec3(SHALLOWS))/255.0;
     }
-    return base + vec3(float(terrainDetail(material, cell, position))/255.0);
+    return base + vec3(float(terrainDetail(material, detailed ? cell : cell/8, p))/255.0);
 }
 """.replace("CASES", "\n    ".join(cases))
         .replace("WATER_COLOR", water)
         .replace("SHORE_COLOR", shore)
+        .replace("SHALLOWS", ", ".join(str(channel) for channel in SHALLOWS))
     )

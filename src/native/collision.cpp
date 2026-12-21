@@ -3,6 +3,9 @@
 #include <cmath>
 #include <deque>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace airts {
 using Index = int64_t;
@@ -64,52 +67,6 @@ struct Grid {
     }
 };
 
-PyObject* contacts(PyObject* args) {
-    PyObject *positions, *radii, *speeds, *heads, *links, *directions;
-    PyObject *ranges, *counts, *ids, *geometry;
-    Py_ssize_t start, stop, cols, rows;
-    double max_step, max_radius, step;
-    if (!PyArg_ParseTuple(args, "nnOOOdddnnOOOOOOO", &start, &stop, &positions, &radii, &speeds,
-                          &max_step, &max_radius, &step, &cols, &rows, &heads, &links, &directions,
-                          &ranges, &counts, &ids, &geometry)) return nullptr;
-    Buffer pos(positions, false), rad(radii, false), speed(speeds, false);
-    Buffer grid(heads, false), next(links, false), axis(directions, false);
-    Buffer range(ranges, true), count(counts, true), id(ids, true), geo(geometry, true);
-    require(pos.view.ndim == 2 && id.view.ndim == 2, "expected contact matrices");
-    const Index n = pos.view.shape[0], width = id.view.shape[1];
-    require(0 <= start && start <= stop && stop <= n && cols > 0 && rows > 0 &&
-            cols <= PY_SSIZE_T_MAX / rows && step > 0 && width > 0, "invalid contact grid");
-    const auto xy = pos.data<double>({n, 2});
-    const auto radii_in = rad.data<double>({n});
-    const auto speeds_in = speed.data<double>({n});
-    const auto first = grid.data<Index>({rows * cols});
-    const auto link = next.data<Index>({n});
-    const auto direction = axis.data<double>({n, 2});
-    auto bounds = range.data<double>({n});
-    auto sizes = count.data<Index>({n});
-    auto neighbors = id.data<Index>({n, width});
-    auto normals = geo.data<double>({n, width, 4});
-
-    const Grid index{cols, rows, step, first, link, xy, direction, n};
-    bool valid = true;
-    Py_BEGIN_ALLOW_THREADS
-    for (Index i = start; i < stop && valid; ++i) {
-        const double base = radii_in[i] + max_radius, speed_i = speeds_in[i];
-        // Enclose both associations used by prediction and certification.
-        const double radius = std::max(base + speed_i + max_step, base + (speed_i + max_step));
-        bounds[i] = radius;
-        auto row = neighbors + i * width;
-        const Index used = index.gather(i, radius, row, width);
-        sizes[i] = used;
-        valid = used != -2;
-        for (Index k = 0; k < used; ++k)
-            index.normal(i, row[k], normals + (i * width + k) * 4);
-    }
-    Py_END_ALLOW_THREADS
-    require(valid, "invalid contact bucket chain");
-    Py_RETURN_NONE;
-}
-
 // A violated plane clips the speed circle to an interval along its tangent.
 // Its endpoints depend only on earlier planes, so the four sidestep trials
 // can reuse the same interval as the direct trial.
@@ -153,21 +110,38 @@ struct Step {
     bool feasible;
 };
 
-static Step project(double vx, double vy, double limit, std::vector<Plane>& planes) {
-    Step r{vx, vy, true};
-    const double length = norm(vx, vy);
-    if (length > limit) {
-        r.x = vx * limit / length;
-        r.y = vy * limit / length;
-    }
+static Step capped(double x, double y, double limit, double length) {
+    if (length > limit) return {x * limit / length, y * limit / length, true};
+    return {x, y, true};
+}
+
+// The four sidestep candidates share the same ordered clipping planes.
+// Read each plane once and retain the original scoring order on ties.
+template<size_t Count>
+static void project(const Step (&intent)[Count], Step (&result)[Count],
+                    double limit, std::vector<Plane>& planes) {
     for (auto& p : planes) {
-        if (p.x * r.x + p.y * r.y >= p.gap - 1e-10) continue;
-        if (!p.clip(planes.data(), limit)) return {0, 0, false};
-        const double along = std::min(p.hi, std::max(p.lo, -p.y * vx + p.x * vy));
-        r.x = p.x * p.gap - p.y * along;
-        r.y = p.y * p.gap + p.x * along;
+        for (size_t k = 0; k < Count; ++k) {
+            auto& r = result[k];
+            if (!r.feasible || p.x * r.x + p.y * r.y >= p.gap - 1e-10) continue;
+            if (!p.clip(planes.data(), limit)) {
+                r = {0, 0, false};
+                if constexpr (Count == 1) return;
+                continue;
+            }
+            const double along = std::min(p.hi, std::max(p.lo,
+                -p.y * intent[k].x + p.x * intent[k].y));
+            r.x = p.x * p.gap - p.y * along;
+            r.y = p.y * p.gap + p.x * along;
+        }
     }
-    return r;
+}
+
+static Step direct(double x, double y, double limit, double length, std::vector<Plane>& planes) {
+    const Step intent[] = {{x, y, true}};
+    Step result[] = {capped(x, y, limit, length)};
+    project(intent, result, limit, planes);
+    return result[0];
 }
 
 static PyObject* item(PyObject* tuple, Index index) {
@@ -178,13 +152,18 @@ static PyObject* item(PyObject* tuple, Index index) {
 
 // Keep views pinned until the serial pass has finished, even on allocation failure.
 struct Invalid {};
+// Each cached row has at most 32 slots. Keep per-pass masks in stable
+// neighbor order and the original broad-phase counts for diagnostics.
+constexpr Index screen_width = 7;
 struct Batch {
     std::deque<Buffer> buffers;
     Grid grid{};
     Index n, width;
     double max_step, max_radius;
-    const Index *order, *offsets, *counts, *ids, *cells;
-    const double *walls, *ranges, *geometry, *speeds, *radii;
+    const Index *order, *offsets, *cells;
+    Index *counts, *ids;
+    const double *walls, *speeds, *radii;
+    double *ranges, *geometry;
     const Flag* active;
     double* preferred;
     Flag *driven, *pressure, *yielded;
@@ -198,7 +177,7 @@ struct Batch {
         return buffers.emplace_back(obj, write).data<T>(shape);
     }
 
-    explicit Batch(PyObject* args) {
+    explicit Batch(PyObject* args, bool fill = false) {
         auto& pos = buffers.emplace_back(item(args, 0), false);
         require(pos.view.ndim == 2, "expected contact positions");
         grid.n = n = pos.view.shape[0];
@@ -218,14 +197,14 @@ struct Batch {
         cells = array<Index>(body_cells, {n, 2});
         grid.direction = array<double>(axis, {n, 2});
 
-        auto& neighbors = buffers.emplace_back(item(cache, 3), false);
+        auto& neighbors = buffers.emplace_back(item(cache, 3), fill);
         require(neighbors.view.ndim == 2, "expected contact rows");
         width = neighbors.view.shape[1];
         const Index cached = width ? n : 0;
         ids = neighbors.data<Index>({cached, width});
-        ranges = array<double>(item(cache, 1), {cached});
-        counts = array<Index>(item(cache, 2), {cached});
-        geometry = array<double>(item(cache, 4), {cached, width, 4});
+        ranges = array<double>(item(cache, 1), {cached}, fill);
+        counts = array<Index>(item(cache, 2), {cached}, fill);
+        geometry = array<double>(item(cache, 4), {cached, width, 4}, fill);
         auto boundary = item(args, 4);
         offsets = array<Index>(item(boundary, 0), {n + 1});
         walls = array<double>(item(boundary, 1), {offsets[n], 3});
@@ -250,6 +229,41 @@ struct Batch {
     }
 
     template<class Visit>
+    void masked(Index i, Index bits, Visit visit) {
+        uint32_t mask = static_cast<uint32_t>(bits);
+        while (mask) {
+#ifdef _MSC_VER
+            unsigned long column;
+            _BitScanForward(&column, mask);
+#else
+            const auto column = __builtin_ctz(mask);
+#endif
+            if (column >= width || column >= counts[i]) throw Invalid{};
+            const Index slot = i * width + column, j = ids[slot];
+            if (j < 0 || j >= n) throw Invalid{};
+            visit(j, geometry + slot * 4, slot);
+            mask &= mask - 1;
+        }
+    }
+
+    struct Window {
+        double squared;
+        Index left, right, top, bottom;
+
+        bool contains(double distance2, const Index* cell) const {
+            return distance2 <= squared && cell[0] >= left && cell[0] <= right &&
+                   cell[1] >= top && cell[1] <= bottom;
+        }
+    };
+
+    Window window(Index i, double radius) const {
+        const double x = grid.xy[2*i], y = grid.xy[2*i+1];
+        return {radius * radius, cell(x - radius, grid.step, grid.cols),
+                cell(x + radius, grid.step, grid.cols), cell(y - radius, grid.step, grid.rows),
+                cell(y + radius, grid.step, grid.rows)};
+    }
+
+    template<class Visit>
     void query(Index i, double radius, Visit visit) {
         const auto& g = grid;
         if (!width || counts[i] < 0 || radius > ranges[i]) {
@@ -262,31 +276,21 @@ struct Batch {
                 ++candidates;
                 double pair[4];
                 g.normal(i, j, pair);
-                visit(j, pair);
+                visit(j, pair, -1);
             }
             return;
         }
         const Index count = counts[i];
         if (count > width) throw Invalid{};
-        const bool filter = radius < ranges[i];
-        Index left = 0, right = 0, top = 0, bottom = 0;
-        if (filter) {
-            const double x = g.xy[2*i], y = g.xy[2*i+1];
-            left = cell(x - radius, g.step, g.cols);
-            right = cell(x + radius, g.step, g.cols);
-            top = cell(y - radius, g.step, g.rows);
-            bottom = cell(y + radius, g.step, g.rows);
-        }
+        const auto bounds = window(i, radius);
         for (Index k = i * width; k < i * width + count; ++k) {
             const Index j = ids[k];
             if (j == i) continue;
             if (j < 0 || j >= n) throw Invalid{};
             auto pair = geometry + 4*k;
-            if (filter && (pair[0] > radius * radius || cells[2*j] < left ||
-                           cells[2*j] > right || cells[2*j+1] < top || cells[2*j+1] > bottom))
-                continue;
+            if (!bounds.contains(pair[0], cells + 2*j)) continue;
             ++candidates;
-            visit(j, pair);
+            visit(j, pair, k);
         }
     }
 };
@@ -299,8 +303,13 @@ struct Prediction : Batch {
     double *depths, *minimum;
     std::vector<Flag> glancing;
     bool changed = false;
+    // Sorted row offsets for contacts whose relative velocity can change.
+    // Negative entries defer a whole row (overflow, uncached or initially at rest).
+    std::vector<Index> retry;
+    std::vector<Flag> awakened;
+    Index* screened = nullptr;
 
-    explicit Prediction(PyObject* args) : Batch(args), glancing(n) {
+    explicit Prediction(PyObject* args, bool fill = false) : Batch(args, fill) {
         masses = array<double>(item(args, 12), {n});
         strong = array<Flag>(item(args, 13), {n});
         stationary = array<Flag>(item(args, 14), {n});
@@ -312,6 +321,10 @@ struct Prediction : Batch {
         minimum = array<double>(item(args, 20), {n}, true);
         coincident = array<Flag>(item(args, 21), {n}, true);
         demands = array<Flag>(item(args, 22), {n}, true);
+        if (item(args, 23) != Py_None) {
+            require(width > 0 && width <= 32, "unexpected prediction mask width");
+            screened = array<Index>(item(args, 23), {n, screen_width}, true);
+        }
     }
 
     Index root(Index i) {
@@ -331,6 +344,22 @@ struct Prediction : Batch {
         minimum[r] = std::min({minimum[a], minimum[b], length > 1e-9 ? length : 1e30});
         coincident[r] = coincident[a] || coincident[b] || length <= 1e-9;
         demands[r] = demands[a] || demands[b];
+    }
+
+    // Yielding is the only transition to driven during prediction. Wake every
+    // bucket that could own a contact with i, including uncached overflow.
+    void wake_neighbors(Index i) {
+        const auto bounds = window(i, radii[i] + max_radius + speeds[i] + max_step + 1e-4);
+        for (Index y = bounds.top; y <= bounds.bottom; ++y)
+            for (Index x = bounds.left; x <= bounds.right; ++x)
+                awakened[y * grid.cols + x] = true;
+    }
+
+    bool asleep(Index i) const {
+        if (screened[screen_width*i + 6]) return false;
+        const Index x = cells[2*i], y = cells[2*i+1];
+        if (x < 0 || x >= grid.cols || y < 0 || y >= grid.rows) throw Invalid{};
+        return !awakened[y * grid.cols + x];
     }
 
     void yield_to(Index i, Index j) {
@@ -356,15 +385,90 @@ struct Prediction : Batch {
                 glancing[j] = true;
             }
         }
+        if (screened && !driven[i]) wake_neighbors(i);
         driven[i] = yielded[i] = pressure[i] = true;
     }
 
-    void pair(Index i, Index j, const double* geo, bool second) {
-        // Pathless endpoints own mixed edges. Only the first sweep discovers resting overlaps.
+    // Only immutable inputs enter this test. Keep live pressure, overlap unions
+    // and velocity corrections in sweep order, including passive-passive edges.
+    bool eligible(Index i, Index j, const double* geo, bool second) {
         if ((stationary[i] == stationary[j] && j <= i) || (active[i] && stationary[j]) ||
-            (second && !driven[i] && !driven[j])) return;
+            (second && !driven[i] && !driven[j])) return false;
         ++checks;
-        const double nx = geo[1], ny = geo[2], length = geo[3];
+        const double gap = radii[i] + radii[j] - geo[3];
+        if (gap >= 0) return true;
+        if (gap < -speeds[i] - speeds[j]) return false;
+        return !active[i] || !active[j] || (masses[i] != masses[j] && (strong[i] || strong[j]));
+    }
+
+    double reach(Index i, bool moving) const {
+        double radius = radii[i] + max_radius;
+        if (stationary[i] && moving) radius += speeds[i] + max_step;
+        return radius;
+    }
+
+    void screen(Index start, Index stop, bool moving, double fringe_step, const double* original) {
+        for (Index i = start; i < stop; ++i) {
+            const double base = radii[i] + max_radius;
+            const double radius = reach(i, moving);
+            // Joint opening restores speed and passive status together, so
+            // a leader's displacement cap stays the same after recovery.
+            const double speed = limit(i);
+            const double envelope = base + speed + max_step;
+            const double fringe = base + (speeds[i] + fringe_step) * 0.25;
+            auto out = screened + i * screen_width;
+            // Gather once with the full pre-recovery speed cap. The row is
+            // private to this lane until all normals and masks are committed.
+            const double cap = original[i];
+            ranges[i] = std::max(base + cap + max_step, base + (cap + max_step));
+            counts[i] = grid.gather(i, ranges[i], ids + i * width, width);
+            if (counts[i] == -2) throw Invalid{};
+            if (counts[i] < 0) {
+                out[0] = out[3] = out[5] = -1;
+                continue;
+            }
+            if (std::max({radius, envelope, fringe}) > ranges[i]) throw Invalid{};
+            const auto predict = window(i, radius), certify = window(i, envelope);
+            const auto release = window(i, fringe);
+            bool ready = driven[i];
+            Index mask = 0, certificate = 0, nearby = 0, tested = 0;
+            candidates = checks = 0;
+            for (Index k = 0; k < counts[i]; ++k) {
+                const Index slot = i * width + k, j = ids[slot];
+                auto geo = geometry + 4*slot;
+                grid.normal(i, j, geo);
+                if (j == i) continue;
+                const auto location = cells + 2*j;
+                const Index bit = Index{1} << k;
+                if (predict.contains(geo[0], location)) {
+                    ++candidates;
+                    if (eligible(i, j, geo, false)) {
+                        mask |= bit;
+                        // Preserve even sub-overlap corrections in pair().
+                        ready = ready || driven[j] || radii[i] + radii[j] - geo[3] > 1e-9;
+                    }
+                }
+                if (certify.contains(geo[0], location)) {
+                    ++tested;
+                    // Retain all planes reachable at both speed caps, with a
+                    // margin larger than the circle solver's rounding tolerance.
+                    if (geo[3] <= radii[i] + radii[j] + speed + limit(j) + 1e-4)
+                        certificate |= bit;
+                }
+                if (release.contains(geo[0], location)) nearby |= bit;
+            }
+            out[0] = mask;
+            out[1] = candidates;
+            out[2] = checks;
+            out[3] = certificate;
+            out[4] = tested;
+            out[5] = nearby;
+            out[6] = ready;
+        }
+    }
+
+    void pair(Index i, Index j, const double* geo, Index slot, bool second) {
+        const double length = geo[3];
         const double gap = radii[i] + radii[j] - length;
         if (gap > 1e-8) {
             if (!second) overlap(i, j, gap, length);
@@ -372,8 +476,14 @@ struct Prediction : Batch {
             return;  // Joint release owns the entire overlap correction.
         }
         const bool weighted = masses[i] != masses[j] && (strong[i] || strong[j]);
-        if ((!driven[i] && !driven[j] && gap <= 1e-9) || gap < -speeds[i] - speeds[j] ||
-            (gap < 0 && active[i] && active[j] && !weighted)) return;
+        // Even two currently resting bodies may start yielding later in this sweep.
+        if (!second && slot >= 0) retry.push_back(slot);
+        if (!driven[i] && !driven[j] && gap <= 1e-9) return;
+        correct_pair(i, j, geo, weighted);
+    }
+
+    void correct_pair(Index i, Index j, const double* geo, bool weighted) {
+        const double nx = geo[1], ny = geo[2], gap = radii[i] + radii[j] - geo[3];
         const double required = std::min(gap + 1e-8, (speeds[i] + speeds[j]) * 0.25);
         auto deficit = [&]() {
             return required - (nx * (preferred[2*i] - preferred[2*j]) +
@@ -398,13 +508,12 @@ struct Prediction : Batch {
             auto v = preferred + 2*k;
             const double x = v[0] + nx * amount * sign, y = v[1] + ny * amount * sign;
             const double speed = limit(k);
-            Step r{x, y, true};
-            if (offsets[k] == offsets[k+1]) {
-                const double length = norm(x, y);
-                if (length > speed) r = {x * speed / length, y * speed / length, true};
-            } else {
+            const double length = norm(x, y);
+            Step r;
+            if (offsets[k] == offsets[k+1]) r = capped(x, y, speed, length);
+            else {
                 boundaries(k);
-                r = project(x, y, speed, planes);
+                r = direct(x, y, speed, length, planes);
             }
             if (!r.feasible) return;
             remaining -= sign * (nx * (r.x - v[0]) + ny * (r.y - v[1]));
@@ -423,35 +532,86 @@ struct Prediction : Batch {
     }
 
     void run() {
+        glancing.resize(n);
+        if (screened) awakened.resize(grid.cols * grid.rows);
         bool moving = false;
         for (Index i = 0; i < n; ++i) {
-            if (active[i] || preferred[2*i] != 0 || preferred[2*i+1] != 0) {
-                moving = true;
-                break;
-            }
+            // Initialize every live row, including previously inactive capacity.
+            yielded[i] = relaying[i] = coincident[i] = false;
+            parents[i] = i;
+            depths[i] = 0;
+            minimum[i] = 1e30;
+            moving = moving || active[i] || preferred[2*i] != 0 || preferred[2*i+1] != 0;
         }
-        for (int sweep = 0; sweep < 2; ++sweep) {
-            changed = false;
-            for (Index k = n; k > 0; --k) {
-                const Index i = order[k-1];
-                if (i < 0 || i >= n) throw Invalid{};
-                double radius = radii[i] + max_radius;
-                if (stationary[i] && moving) radius += speeds[i] + max_step;
-                query(i, radius, [&](Index j, const double* geo) { pair(i, j, geo, sweep != 0); });
+        auto scan = [&](Index i, bool second) {
+            const auto radius = reach(i, moving);
+            if (!second && (!width || counts[i] < 0 || radius > ranges[i]))
+                retry.push_back(-1 - i);
+            query(i, radius, [&](Index j, const double* geo, Index slot) {
+                if (eligible(i, j, geo, second)) pair(i, j, geo, slot, second);
+            });
+        };
+        retry.reserve(n);
+        for (Index k = n; k > 0; --k) {
+            const Index i = order[k-1];
+            if (i < 0 || i >= n) throw Invalid{};
+            if (!screened || screened[screen_width*i] < 0) {
+                scan(i, false);
+                continue;
             }
-            if (!changed) break;
+            const auto row = screened + screen_width*i;
+            if (row[1] < 0 || row[1] > width || row[2] < 0 || row[2] > row[1]) throw Invalid{};
+            candidates += row[1];
+            checks += row[2];
+            if (!row[0]) continue;
+            if (asleep(i)) {
+                retry.push_back(-1 - i);
+                continue;
+            }
+            masked(i, row[0], [&](Index j, const double* geo, Index slot) {
+                pair(i, j, geo, slot, false);
+            });
+        }
+        if (changed) {
+            // Replay in the original sweep order. Ownership, overlap membership
+            // and reach are invariant. Velocity, yielding and pressure are live.
+            auto replay = [&](Index i, Index j, const double* geo) {
+                ++candidates;
+                if (!driven[i] && !driven[j]) return;
+                ++checks;
+                correct_pair(i, j, geo, masses[i] != masses[j] && (strong[i] || strong[j]));
+            };
+            for (const Index slot : retry) {
+                if (slot >= 0) {
+                    replay(slot / width, ids[slot], geometry + 4*slot);
+                    continue;
+                }
+                const Index i = -1 - slot;
+                if (!screened || screened[screen_width*i] < 0) {
+                    scan(i, true);
+                } else if (!asleep(i)) {
+                    // A deferred row had no overlaps. Its original mask is
+                    // exactly the set the first sweep would have queued.
+                    masked(i, screened[screen_width*i], [&](Index j, const double* geo, Index) {
+                        replay(i, j, geo);
+                    });
+                }
+            }
         }
         metrics[2] += checks;
     }
 };
 
 struct Certification : Batch {
+    const Index* screened = nullptr;
     const double* seed;
     double* result;
 
     explicit Certification(PyObject* args) : Batch(args) {
         seed = array<double>(item(args, 12), {n, 2});
         result = array<double>(item(args, 13), {n, 2}, true);
+        if (item(args, 14) != Py_None)
+            screened = array<Index>(item(args, 14), {n, screen_width});
     }
 
     void run() {
@@ -477,33 +637,45 @@ struct Certification : Batch {
             }
             // Read the latest certified displacement of each neighbor. A common
             // original normal bounds the entire relative trajectory, including t=0.
-            query(i, radii[i] + max_radius + speed + max_step, [&](Index j, const double* geo) {
-                ++checks;
+            auto constrain = [&](Index j, const double* geo, Index) {
                 const double nx = geo[1], ny = geo[2];
                 double gap = std::min(0.0, radii[i] + radii[j] - geo[3]);
                 gap += nx * (result[2*j] - grid.xy[2*j]) + ny * (result[2*j+1] - grid.xy[2*j+1]);
                 if (gap > -speed - 1e-8) planes.push_back({nx, ny, gap});
-            });
-            Step best = project(vx, vy, speed, planes);
+            };
+            if (screened && screened[i * screen_width + 3] >= 0) {
+                const auto row = screened + i * screen_width;
+                if (row[4] < 0 || row[4] > width) throw Invalid{};
+                candidates += row[4];
+                checks += row[4];
+                masked(i, row[3], constrain);
+            } else {
+                const auto before = candidates;
+                query(i, radii[i] + max_radius + speed + max_step, constrain);
+                checks += candidates - before;
+            }
+            Step best = direct(vx, vy, speed, step, planes);
             if (best.feasible && step > 1e-9 &&
                 best.x * vx + best.y * vy < 0.9 * (vx * vx + vy * vy)) {
                 auto score = [&](Step r) {
                     return (r.x * vx + r.y * vy) / step + norm(r.x, r.y) * 0.25;
                 };
                 double value = score(best);
-                auto trial = [&](double x, double y) {
-                    const auto r = project(x, y, speed, planes);
-                    if (!r.feasible) return;
+                const double a = (vx - vy) * 0.707106781, b = (vx + vy) * 0.707106781;
+                const Step intent[] = {{a, b, true}, {b, -a, true},
+                                       {-vy, vx, true}, {vy, -vx, true}};
+                const double diagonal = norm(a, b);
+                Step trials[] = {capped(a, b, speed, diagonal), capped(b, -a, speed, diagonal),
+                                 capped(-vy, vx, speed, step), capped(vy, -vx, speed, step)};
+                project(intent, trials, speed, planes);
+                for (const auto& r : trials) {
+                    if (!r.feasible) continue;
                     const double candidate = score(r);
                     if (candidate > value + 1e-9) {
                         best = r;
                         value = candidate;
                     }
-                };
-                trial((vx - vy) * 0.707106781, (vx + vy) * 0.707106781);
-                trial((vx + vy) * 0.707106781, (vy - vx) * 0.707106781);
-                trial(-vy, vx);
-                trial(vy, -vx);
+                }
             }
             if (best.feasible) {
                 result[2*i] = grid.xy[2*i] + best.x;
@@ -513,11 +685,6 @@ struct Certification : Batch {
                 (!best.feasible || norm(best.x, best.y) < 1e-8)) pressure[i] = true;
         }
     }
-};
-
-struct WithoutGIL {
-    PyThreadState* state = PyEval_SaveThread();
-    ~WithoutGIL() { PyEval_RestoreThread(state); }
 };
 
 template<class Pass>
@@ -534,6 +701,27 @@ static PyObject* solve(PyObject* args, Index expected) {
     return PyLong_FromLongLong(pass.checks);
 }
 
-PyObject* predict(PyObject* args) { return solve<Prediction>(args, 23); }
-PyObject* certify(PyObject* args) { return solve<Certification>(args, 14); }
+PyObject* screen_contacts(PyObject* args) {
+    PyObject *inputs, *original;
+    Py_ssize_t start, stop;
+    int moving;
+    double fringe_step;
+    if (!PyArg_ParseTuple(args, "O!nnpdO", &PyTuple_Type, &inputs, &start, &stop,
+                          &moving, &fringe_step, &original))
+        return nullptr;
+    require(PyTuple_Size(inputs) == 24, "unexpected prediction arguments");
+    Prediction pass(inputs, true);
+    const auto caps = pass.array<double>(original, {pass.n});
+    require(pass.screened && start >= 0 && start <= stop && stop <= pass.n, "invalid screen rows");
+    try {
+        WithoutGIL release;
+        pass.screen(start, stop, moving, fringe_step, caps);
+    } catch (Invalid&) {
+        require(false, "invalid contact row");
+    }
+    Py_RETURN_NONE;
+}
+
+PyObject* predict(PyObject* args) { return solve<Prediction>(args, 24); }
+PyObject* certify(PyObject* args) { return solve<Certification>(args, 15); }
 }  // namespace airts

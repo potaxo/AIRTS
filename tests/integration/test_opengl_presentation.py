@@ -9,6 +9,7 @@ from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pygame
 import pytest
 from tests.maps import placement, scenario_map
@@ -17,6 +18,7 @@ from tests.scout_scenario import head_on_scout_simulation
 from airts.contracts.commands import MoveCommand
 from airts.contracts.spatial import Point
 from airts.presentation.app import AirtsApp
+from airts.presentation.battle_compute import BattleCompute
 from airts.presentation.gpu_shapes import SHAPE_FLOATS
 from airts.presentation.metrics import PresentationMetrics
 from airts.presentation.opengl_renderer import (
@@ -25,12 +27,55 @@ from airts.presentation.opengl_renderer import (
     OpenGLRendererError,
 )
 from airts.presentation.palette import match_color
-from airts.presentation.visuals.gpu import ENTITY_FLOATS, pack_entities
+from airts.presentation.visuals.gpu import ENTITY_FLOATS, STYLE_ROWS, pack_entities
 from airts.simulation import Simulation
 from airts.world.map import GameMap, load_map_data
+from airts.world.visibility import _visibility_words
 
 DISPLAY_SIZE = (3840, 2160)
 UNIT_COUNT = 1_000
+
+
+@pytest.mark.performance
+def test_compute_matches_exact_vision_and_stable_target_order_after_resize() -> None:
+    renderer = OpenGLRenderer.from_standalone_context()
+    try:
+        if not renderer.supports_battle_compute:
+            pytest.skip("OpenGL driver lacks battle compute extensions")
+    finally:
+        renderer.release()
+    query = BattleCompute()
+    try:
+        # A closer ally, two enemies exactly at range, and an enemy outside it.
+        # Exercise partial workgroups, both sides of a word, and buffer reuse.
+        for n in (5, 4097, 7, 4097):
+            rows = np.tile([129.5, 0.5, 1.0], (n, 1))
+            rows[:5] = [
+                [64.5, 5.5, 5],
+                [67.5, 9.5, 0],
+                [61.5, 1.5, 3],
+                [64.5, 5.5, 4],
+                [70, 5.5, 8],
+            ]
+            labels = np.zeros(n, dtype=np.int64)
+            labels[:5] = [0, 2, 1, 3, 1]
+            radii = np.full(n, -1.0)
+            radii[0] = 5
+            hostile = [[False] * 4 for _ in range(4)]
+            hostile[0][1] = hostile[0][2] = True
+            targets, masks = query(130, 11, rows, labels, radii, hostile)
+            assert targets[0] == 1 and (targets[1:] == -1).all()
+            for group in range(4):
+                expected = _visibility_words(rows[labels == group], 130, 11)
+                np.testing.assert_array_equal(masks[group], expected)
+            # Reuse the allocation with no shooters or visible enemy territory.
+            labels.fill(0)
+            radii.fill(-1)
+            targets, masks = query(130, 11, rows, labels, radii, hostile)
+            assert (targets == -1).all()
+            assert not masks[1:].any()
+    finally:
+        query.close()
 
 
 def _native_four_k_app(simulation: Simulation, entity_ids: tuple[str, ...]) -> AirtsApp:
@@ -70,13 +115,15 @@ def test_wslg_opengl_prefers_wayland_unless_the_user_selected_a_video_driver(
         assert os.environ["SDL_VIDEODRIVER"] == "x11"
 
 
+@pytest.mark.parametrize("compute", [False, True])
 def test_default_runtime_submits_and_releases_the_opengl_renderer(
     make_map: Callable[[int], GameMap],
+    compute: bool,
 ) -> None:
     """The normal app path must use OpenGL and release GPU objects before display shutdown."""
 
     app = AirtsApp(Simulation(make_map(1)))
-    renderer = Mock()
+    renderer = Mock(supports_battle_compute=compute)
     gc_thresholds = gc.get_threshold()
     gc_enabled = gc.isenabled()
     observed_thresholds = []
@@ -91,6 +138,7 @@ def test_default_runtime_submits_and_releases_the_opengl_renderer(
         patch("airts.presentation.app.pygame.display.gl_set_attribute") as gl_set_attribute,
         patch("airts.presentation.app.pygame.display.set_mode", return_value=Mock()) as set_mode,
         patch("airts.presentation.app.OpenGLRenderer.from_active_context", return_value=renderer),
+        patch("airts.presentation.app.BattleCompute") as query,
         patch("airts.presentation.app.pygame.display.set_caption"),
         patch("airts.presentation.app.pygame.font.Font", side_effect=(Mock(), Mock())),
         patch("airts.presentation.app.pygame.time.Clock", return_value=clock),
@@ -113,6 +161,7 @@ def test_default_runtime_submits_and_releases_the_opengl_renderer(
     assert gl_set_attribute.call_count == 4
     renderer.render.assert_called_once_with(app, app.WINDOW_SIZE)
     renderer.release.assert_called_once_with()
+    assert query.call_count == query.return_value.close.call_count == int(compute)
     software_draw.assert_not_called()
     flip.assert_called_once_with()
     clock.tick.assert_called_once_with(1_000)
@@ -209,7 +258,8 @@ def test_opengl_renderer_batches_scene_primitives_and_releases_gpu_resources() -
     texture = MagicMock()
     terrain_texture = MagicMock()
     sprite_texture = MagicMock()
-    context.texture.side_effect = (sprite_texture, terrain_texture, texture)
+    style_texture = MagicMock()
+    context.texture.side_effect = (sprite_texture, style_texture, terrain_texture, texture)
     renderer = OpenGLRenderer(module, context)
     simulation, eastbound, westbound = head_on_scout_simulation()
     entity_ids = eastbound + westbound
@@ -310,7 +360,9 @@ def test_opengl_renderer_batches_scene_primitives_and_releases_gpu_resources() -
     texture.release.assert_called_once_with()
     terrain_texture.release.assert_called_once_with()
     sprite_texture.release.assert_called_once_with()
-    assert context.texture.call_count == 3
+    style_texture.release.assert_called_once_with()
+    style_texture.write.assert_not_called()
+    assert context.texture.call_count == 4
     assert all(resource.release.called for resource in (*vertex_arrays, *buffers, *programs))
 
 
@@ -423,8 +475,9 @@ def test_opengl_normal_scene_preserves_full_health_bars_and_outer_selection_outl
     values.frombytes(frame.entity_buffer)
     records = [values[i : i + ENTITY_FLOATS] for i in range(0, len(values), ENTITY_FLOATS)]
     assert len(records) == 3
-    assert all(row[19] == 1 for row in records)  # GPU health bars for every entity.
-    assert sum(row[22] == 1 and row[23] == 1 for row in records) == 1
+    assert len(frame.entity_buffer) == 3 * 48
+    assert all(int(row[11]) & 4 == 0 for row in records)  # Show every health bar.
+    assert sum(bool(int(row[11]) & 2) for row in records) == 1
 
 
 @pytest.mark.parametrize("teams", [False, True], ids=["sandbox", "team-match"])
@@ -463,10 +516,9 @@ def test_large_enemy_selection_keeps_all_units_and_highlights_them(teams: bool) 
     base = match_color(app.simulation.game_map, "enemy") if teams else (218, 78, 78)
     expected = (*[component / 255 for component in base], 1)
     for i in range(130):
-        assert tuple(values[i * ENTITY_FLOATS + 8 : i * ENTITY_FLOATS + 12]) == pytest.approx(
-            expected
-        )
-        assert values[i * ENTITY_FLOATS + 22] == -1  # GPU applies the large-selection tint.
+        code = int(values[i * ENTITY_FLOATS + 11])
+        assert STYLE_ROWS[code >> 3][4:8] == pytest.approx(expected)
+        assert code & 6 == 6  # Selected and in a large group.
 
 
 def test_opengl_frame_batches_live_projectile_feedback_on_the_gpu() -> None:

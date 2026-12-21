@@ -10,12 +10,9 @@ from math import ceil, floor, sqrt
 
 import numpy as np
 
-from airts.contracts.spatial import Point
 from airts.world._numeric import FloatArray, WordArray, compile_numeric
 from airts.world.entities import Entity
 from airts.world.map import Cell, GameMap
-
-GROUPED_VISIBILITY_MIN_SOURCES = 129
 
 
 class VisibilityState(StrEnum):
@@ -61,6 +58,11 @@ class PlayerVisibility:
     )
 
     def __post_init__(self) -> None:
+        # Rebuild once during restore, outside the first live tick.
+        masks = [0] * self.height
+        for x, y in self.visible:
+            masks[y] |= 1 << x
+        self._visible_row_masks = tuple(masks)
         self.last_observed_tick = _ObservationTicks(
             self.visible, self.explored, self.last_observed_tick
         )
@@ -71,26 +73,6 @@ class PlayerVisibility:
         if cell in self.explored:
             return VisibilityState.EXPLORED
         return VisibilityState.UNEXPLORED
-
-    def update(self, sources: tuple[tuple[Point, float], ...], tick: int) -> tuple[int, int, int]:
-        return self.update_masks(
-            tuple(
-                _source_row_masks(position, radius, self.width, self.height)
-                for position, radius in sources
-            ),
-            tick,
-        )
-
-    def update_masks(
-        self,
-        source_masks: tuple[tuple[tuple[int, int], ...], ...],
-        tick: int,
-    ) -> tuple[int, int, int]:
-        row_masks = [0] * self.height
-        for source in source_masks:
-            for y, mask in source:
-                row_masks[y] |= mask
-        return self.update_combined_masks(row_masks, tick)
 
     def update_combined_masks(
         self,
@@ -106,13 +88,10 @@ class PlayerVisibility:
         newly_visible: set[Cell] = set()
         no_longer_visible: set[Cell] = set()
         previous_masks = self._visible_row_masks
-        if not previous_masks:
-            restored_masks = [0] * self.height
-            for x, y in self.visible:
-                restored_masks[y] |= 1 << x
-            previous_masks = tuple(restored_masks)
         for y, mask in enumerate(row_masks):
             previous = previous_masks[y]
+            if mask == previous:
+                continue
             newly_visible.update(_cells_for_row(y, mask & ~previous))
             no_longer_visible.update(_cells_for_row(y, previous & ~mask))
         if observations.tick is not None:
@@ -143,126 +122,62 @@ class VisibilitySystem:
         _visibility_words(np.empty((0, 3), dtype=np.float64), game_map.width, game_map.height)
         self.players: dict[str, PlayerVisibility] = {}
         self._grouped_masks: dict[str, tuple[bytes, list[int]]] = {}
-        self._source_masks: dict[
-            str,
-            tuple[str, Point, float, tuple[tuple[int, int], ...]],
-        ] = {}
+
+    def source_masks(self, owner: str, sources: FloatArray) -> list[int]:
+        signature = sources.tobytes()
+        cached = self._grouped_masks.get(owner)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        words = _visibility_words(sources, self.game_map.width, self.game_map.height)
+        masks = unpack_masks(words)
+        self._grouped_masks[owner] = signature, masks
+        return masks
 
     def update(
         self,
         entities: dict[str, Entity],
         tick: int,
         *,
-        sources_by_owner: dict[str, FloatArray] | None = None,
+        masks: dict[str, list[int]] | None = None,
     ) -> dict[str, tuple[int, int, int]]:
-        if len(entities) >= GROUPED_VISIBILITY_MIN_SOURCES:
-            return self._update_grouped(entities, tick, sources_by_owner)
-        self._grouped_masks.clear()
-        sources: dict[str, list[tuple[tuple[int, int], ...]]] = {}
-        for entity_id, entity in entities.items():
-            position = entity.selection_position
-            radius = entity.vision_range
-            cached = self._source_masks.get(entity_id)
-            if (
-                cached is None
-                or cached[0] != entity.owner_id
-                or cached[1] != position
-                or cached[2] != radius
-            ):
-                masks = _source_row_masks(
-                    position,
-                    radius,
-                    self.game_map.width,
-                    self.game_map.height,
-                )
-                cached = (entity.owner_id, position, radius, masks)
-                self._source_masks[entity_id] = cached
-            sources.setdefault(entity.owner_id, []).append(cached[3])
-        for removed_id in self._source_masks.keys() - entities.keys():
-            del self._source_masks[removed_id]
-        changes: dict[str, tuple[int, int, int]] = {}
-        for player_id in sorted(set(self.players).union(sources)):
-            visibility = self.players.setdefault(
-                player_id, PlayerVisibility(self.game_map.width, self.game_map.height)
-            )
-            changes[player_id] = visibility.update_masks(tuple(sources.get(player_id, [])), tick)
-        return changes
-
-    def _update_grouped(
-        self,
-        entities: dict[str, Entity],
-        tick: int,
-        sources_by_owner: dict[str, FloatArray] | None,
-    ) -> dict[str, tuple[int, int, int]]:
-        """Compute exact circle unions without rebuilding Python masks for every unit."""
-        self._source_masks.clear()
-        if sources_by_owner is None:
-            # Construction, restoration and standalone updates have no combat batch.
+        if masks is None:
+            # Construction, restoration and single-owner worlds have no combat batch.
             rows: dict[str, list[tuple[float, float, float]]] = {}
             for entity in entities.values():
                 center = entity.selection_position
                 rows.setdefault(entity.owner_id, []).append(
                     (center.x, center.y, entity.vision_range)
                 )
-            sources_by_owner = {
-                owner: np.asarray(points, dtype=np.float64) for owner, points in rows.items()
+            masks = {
+                owner: self.source_masks(owner, np.asarray(points, dtype=np.float64))
+                for owner, points in rows.items()
             }
         changes: dict[str, tuple[int, int, int]] = {}
-        for player_id in sorted(set(self.players).union(sources_by_owner)):
-            array = sources_by_owner.get(player_id)
-            if array is None:
-                array = np.empty((0, 3), dtype=np.float64)
-            signature = array.tobytes()
-            cached = self._grouped_masks.get(player_id)
-            if cached is None or cached[0] != signature:
-                words = _visibility_words(array, self.game_map.width, self.game_map.height)
-                packed = words.astype("<u8", copy=False).tobytes()
-                stride = words.shape[1] * words.itemsize
-                row_masks = [
-                    int.from_bytes(packed[offset : offset + stride], "little")
-                    for offset in range(0, len(packed), stride)
-                ]
-                self._grouped_masks[player_id] = signature, row_masks
-            else:
-                row_masks = cached[1]
-            visibility = self.players.setdefault(
-                player_id, PlayerVisibility(self.game_map.width, self.game_map.height)
-            )
-            changes[player_id] = visibility.update_combined_masks(row_masks, tick)
+        for owner in sorted(self.players.keys() | masks.keys()):
+            row_masks = masks.get(owner)
+            if row_masks is None:
+                self._grouped_masks.pop(owner, None)
+                row_masks = [0] * self.game_map.height
+            changes[owner] = self.for_player(owner).update_combined_masks(row_masks, tick)
         return changes
 
     def for_player(self, player_id: str) -> PlayerVisibility:
-        return self.players.setdefault(
-            player_id, PlayerVisibility(self.game_map.width, self.game_map.height)
-        )
+        if player_id not in self.players:
+            self.players[player_id] = PlayerVisibility(self.game_map.width, self.game_map.height)
+        return self.players[player_id]
 
     def to_dict(self) -> dict[str, object]:
         return {player_id: state.to_dict() for player_id, state in sorted(self.players.items())}
 
 
-@lru_cache(maxsize=32_768)
-def _source_row_masks(
-    position: Point,
-    radius: float,
-    width: int,
-    height: int,
-) -> tuple[tuple[int, int], ...]:
-    squared_radius = radius * radius
-    minimum_y = max(0, int(position.y - radius))
-    maximum_y = min(height - 1, ceil(position.y + radius))
-    masks: list[tuple[int, int]] = []
-    for y in range(minimum_y, maximum_y + 1):
-        offset_y = position.y - (y + 0.5)
-        remaining = squared_radius - offset_y * offset_y
-        if remaining < 0:
-            continue
-        horizontal_radius = sqrt(remaining)
-        minimum_x = max(0, ceil(position.x - horizontal_radius - 0.5))
-        maximum_x = min(width - 1, floor(position.x + horizontal_radius - 0.5))
-        if minimum_x <= maximum_x:
-            mask_width = maximum_x - minimum_x + 1
-            masks.append((y, ((1 << mask_width) - 1) << minimum_x))
-    return tuple(masks)
+def unpack_masks(words: WordArray) -> list[int]:
+    """CPU and GPU both return little-endian rows padded to 64 bits."""
+    packed = words.astype("<u8", copy=False).tobytes()
+    stride = words.shape[1] * words.itemsize
+    return [
+        int.from_bytes(packed[offset : offset + stride], "little")
+        for offset in range(0, len(packed), stride)
+    ]
 
 
 @lru_cache(maxsize=8_192)

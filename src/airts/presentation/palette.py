@@ -8,6 +8,10 @@ type Color = tuple[int, int, int]
 REPAIR_COLOR: Color = (105, 232, 172)
 RECLAIM_COLOR: Color = (240, 82, 82)
 WORK_BEAM_WIDTH = 3
+SITE_RING: Color = (255, 95, 79)
+SITE_CORE: Color = (255, 218, 123)
+SITE_RIM: Color = (52, 34, 35)
+SITE_MIN_RADIUS = 5
 PROGRESS_COLOR: Color = (76, 156, 240)
 PROGRESS_TRACK: Color = (28, 43, 65)
 
@@ -26,12 +30,12 @@ def match_color(game_map: GameMap, owner_id: str) -> Color:
 
 
 TERRAIN_COLORS: dict[Terrain, Color] = {
-    Terrain.GRASS: (68, 82, 51),
-    Terrain.ROAD: (115, 106, 81),
-    Terrain.FOREST: (41, 61, 43),
-    Terrain.WATER: (44, 76, 94),
-    Terrain.ROCK: (86, 89, 82),
-    Terrain.BRIDGE: (151, 129, 83),
+    Terrain.GRASS: (77, 103, 72),
+    Terrain.ROAD: (151, 132, 98),
+    Terrain.FOREST: (37, 72, 56),
+    Terrain.WATER: (36, 87, 109),
+    Terrain.ROCK: (105, 112, 106),
+    Terrain.BRIDGE: (157, 118, 78),
 }
 
 ENTITY_COLORS: dict[EntityKind, Color] = {

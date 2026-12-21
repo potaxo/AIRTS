@@ -2,7 +2,7 @@
 
 This document owns battle art, terrain detail, interface styling, authoring and visual facing. The
 [performance contract](../milestones/performance.md#fps-and-rendering) owns batching,
-frame staging, latency and workload gates. Production/selection portraits are not implemented.
+frame staging, latency and workload gates.
 
 ## Ownership and files
 
@@ -21,7 +21,8 @@ frame staging, latency and workload gates. Production/selection portraits are no
   fail with their resource name; no silent replacement circles are drawn.
 - [visuals/facing.py](../../src/airts/presentation/visuals/facing.py) owns display-only facing;
   [visuals/gpu.py](../../src/airts/presentation/visuals/gpu.py) encodes sprite instances through
-  the shared [GPU record layout](../../src/airts/presentation/gpu_shapes.py).
+  its compact [native batch writer](../../src/native/render.cpp). [GPU shapes](../../src/airts/presentation/gpu_shapes.py) defines
+  the separate terrain and feedback shape layout.
 - [visuals/terrain.py](../../src/airts/presentation/visuals/terrain.py) owns deterministic material
   patterns, water banks, software detail sources and the matching GLSL functions.
 - [ui/theme.py](../../src/airts/presentation/ui/theme.py) owns semantic interface colors and pixel
@@ -38,18 +39,21 @@ it introduces no observation history or fog rules. README owns its camera contro
 
 ## Shared style
 
-The battlefield uses muted olive ground, brown roads, blue-gray water and gray stone. Forest
-clusters, gravel, short water ripples and bridge planks use hard pixel detail. Water banks follow
-actual adjacent terrain inside the water cell; they do not add obstacles or change map geometry.
-Terrain variation is deterministic in world coordinates. Its eight detail pixels per cell become
-visible only at eight or more screen pixels per cell, keeping distant views clear and avoiding
-subpixel texture shimmer. Central pixels retain the exact terrain palette reference.
+The battlefield uses sage grass, warm gravel roads, blue water, stone and timber decks.
+Both renderers use deterministic 8 × 8 material patterns in world coordinates. Below eight
+screen pixels per cell a pattern spans eight cells per axis, with blue shallows marking the
+water boundary. At higher zoom each cell contains one pattern, with a one-sample bank inside
+water and the central four samples in the reference palette color. Grid lines darken the
+underlying terrain. Site rings have red edges and gold centers. Building selection brackets
+sit three screen pixels outside the footprint, keeping health and production tracks clear.
 
-The interface uses dark green-gray metal panels, hard raised edges, warm light text and gold
-active states. Green retains its resource/work meaning; team colors remain distinct. Selection,
-production, automation tabs, settings, help, saves and the lobby share these primitives. Font
-antialiasing remains enabled for reading small labels. Styling changes preserve button rectangles,
-command routing and the renderer's dirty-region cache; pointer hover adds no redraw work.
+The opening uses a cached, code-drawn [river valley](../../src/airts/presentation/ui/landscape.py).
+The lobby and battle panels share dark blue-gray frames, light text, cyan navigation cues,
+amber active controls and green resources. The match roster stays below the task list, clear
+of all starting positions. Text uses antialiasing. Buttons emit their drawn hit rectangles.
+Selection, construction and production icons reuse the north-facing sprite composites in
+a bounded cache with per-kind colors. These icons identify types, while battlefield tints
+show ownership. The selection rail also displays aggregate health.
 
 Selected direct orders show a connected sequence: red attack segments, white gathering/movement
 segments and green repair segments. Active and queued target segments follow the referenced
@@ -59,7 +63,7 @@ representative-unit limit for large selections; displaying a queue performs no p
 Change terrain/entity/team colors in [palette.py](../../src/airts/presentation/palette.py), material
 patterns in `visuals/terrain.py` and panel/button/text roles in `ui/theme.py`. This separation keeps
 appearance out of gameplay profiles. Terrain and chrome use code-native drawing with existing
-dependencies; no generated covers or image-generation service is involved.
+dependencies.
 
 Artillery feedback uses shared [projectile effects](../../src/airts/presentation/projectile_effects.py)
 in both backends: a larger orange shell with a pale rim follows a display-only parabolic arc above
@@ -82,7 +86,8 @@ Heavy artillery has a visibly thicker barrel and broad muzzle brake. Both artill
 into the sprite tile's forward transparent margin; hull images, display sizes, collision radii,
 footprints and mass stay independent of this visual overhang. Turret pedestals,
 factory bays, repair crosses, command antennas, extractor plumbing and synthesis cores provide
-building silhouettes. Vehicle/turret weapons have separate centered layers. Display sizes preserve
+building silhouettes. Armor highlights, corner bolts, vents and warning stripes are authored
+in the offline generator. Vehicle/turret weapons have separate centered layers. Display sizes preserve
 a smaller scout/light tank and a broader heavy tank without imposing different grid occupancies.
 Health bars sit above visual extents rather than inside large building roofs.
 Active unit production and building upgrades show blue progress tracks below the building's
@@ -131,8 +136,11 @@ field, changes no gameplay or events, and is not guaranteed to retain an idle di
 
 Sources load once into bounded caches. One RGBA atlas includes body/weapon layers and derived
 aligned composites; aligned parts share one draw record without losing either image. The atlas
-uploads once per GPU context and releases with that renderer. Camera changes are uniforms and
-reuse world buffers; position and angle interpolation happen in the vertex shader. Pixel sampling
+and a floating-point style table upload once per GPU context and release with that renderer.
+The vertex shader uses a style code to fetch dimensions, colors and sprite IDs. Position,
+headings, health, progress and the flagged style code occupy 48 bytes per entity.
+Camera changes are uniforms and reuse world buffers. The geometry shader interpolates
+positions and angles and expands each entity into visible quads. Pixel sampling
 is nearest and does not bleed between atlas tiles.
 
 Software uses 32 heading bins and a 512-entry LRU for scale/tint/rotation variants. Variants use
@@ -141,7 +149,7 @@ scene drawing. Software renders cached scene transforms at tick boundaries; the 
 backend provides continuous angle interpolation. Neither renderer changes simulation state.
 
 GPU terrain keeps the one-RGB-texel-per-cell map upload, uses procedural material detail in the
-existing world rectangle and reads adjacent cells only at water-edge pixels. No extra texture or
+existing world rectangle and samples neighbors for water banks and shallows. No extra texture or
 per-frame world geometry is introduced. Software retains a coarse cell map and lazily builds one
 fixed-resolution eight-pixels-per-cell detail surface (18.75 MiB in its RGB surface storage for
 a 320x320 map). Zoom scales only visible crops; map reset releases both sources. Detail and UI

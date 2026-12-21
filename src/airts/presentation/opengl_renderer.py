@@ -12,6 +12,7 @@ import pygame
 
 from airts.contracts.automations import AutomationKind, DefendParameters, target_center
 from airts.contracts.spatial import Point
+from airts.presentation.battle_compute import COMPUTE_EXTENSIONS
 from airts.presentation.gpu_feedback import FeedbackView, GPUFeedback
 from airts.presentation.gpu_shapes import SHAPE_FLOATS, FloatColor, append_shape
 from airts.presentation.lobby import Lobby
@@ -37,10 +38,11 @@ from airts.presentation.visuals.gpu import (
     ENTITY_ATTRIBUTES,
     ENTITY_GEOMETRY_SHADER,
     ENTITY_VERTEX_SHADER,
+    STYLE_ROWS,
     EntityView,
     pack_entities,
 )
-from airts.presentation.visuals.terrain import DETAIL_MIN_TILE, GRID_COLOR, fragment_shader
+from airts.presentation.visuals.terrain import DETAIL_MIN_TILE, GRID_OPACITY, fragment_shader
 from airts.simulation import Simulation
 from airts.world.entities import ProjectileTrace
 from airts.world.units.schema import EntityCategory
@@ -58,6 +60,7 @@ _GPU_RESOURCE_ATTRIBUTES = (
     "_overlay_texture",
     "_terrain_texture",
     "_sprite_texture",
+    "_style_texture",
     "_overlay_vertex_array",
     "_line_vertex_array",
     "_shape_vertex_array",
@@ -357,7 +360,7 @@ class OpenGLFrameBuilder:
         )
         values[-6] = -4.0  # One texel per exact cell; GPU clips the world rectangle.
         count = map_width * map_height
-        grid_color = _float_color(GRID_COLOR)
+        grid_color = (0.0, 0.0, 0.0, GRID_OPACITY)
         for cell in range(0, simulation.game_map.width + 1, 8):
             append_shape(
                 values,
@@ -645,6 +648,7 @@ class OpenGLRenderer:
         self._overlay_texture: Any = None
         self._terrain_texture: Any = None
         self._sprite_texture: Any = None
+        self._style_texture: Any = None
         self._overlay_vertex_array: Any = None
         self._line_vertex_array: Any = None
         self._shape_vertex_array: Any = None
@@ -754,7 +758,7 @@ class OpenGLRenderer:
             self._entity_buffer = context.buffer(reserve=_INITIAL_SHAPE_BUFFER_BYTES, dynamic=True)
             self._entity_vertex_array = context.vertex_array(
                 self._entity_program,
-                [(self._entity_buffer, "4f 4f 4f 4f 4f 4f 4f 4f", *ENTITY_ATTRIBUTES)],
+                [(self._entity_buffer, "4f 4f 4f", *ENTITY_ATTRIBUTES)],
             )
             self._overlay_program["overlay_texture"].value = 0
             atlas_size, pixels = atlas_pixels()
@@ -762,6 +766,14 @@ class OpenGLRenderer:
             self._sprite_texture.filter = module.NEAREST, module.NEAREST
             self._shape_program["sprite_texture"].value = 2
             self._entity_program["sprite_texture"].value = 2
+            self._style_texture = context.texture(
+                (4, len(STYLE_ROWS)),
+                4,
+                data=array("f", (value for row in STYLE_ROWS for value in row)).tobytes(),
+                dtype="f4",
+            )
+            self._style_texture.filter = module.NEAREST, module.NEAREST
+            self._entity_program["entity_styles"].value = 3
             self._feedback = GPUFeedback(module, context)
             context.enable(module.BLEND)
             context.blend_func = (module.SRC_ALPHA, module.ONE_MINUS_SRC_ALPHA)
@@ -797,6 +809,10 @@ class OpenGLRenderer:
                 f"standalone OpenGL 3.3 context creation failed with {backend_name}: {error}"
             ) from error
         return cls(module, context)
+
+    @property
+    def supports_battle_compute(self) -> bool:
+        return all(extension in self._context.extensions for extension in COMPUTE_EXTENSIONS)
 
     @property
     def info(self) -> dict[str, object]:
@@ -914,6 +930,7 @@ class OpenGLRenderer:
             self._line_program["tile"].value = frame.terrain_tile_size
             self._upload_frame(frame)
             self._sprite_texture.use(location=2)
+            self._style_texture.use(location=3)
             if frame.terrain_shape_count:
                 self._shape_program["terrain_origin"].value = frame.terrain_origin
                 self._shape_program["terrain_tile_size"].value = frame.terrain_tile_size
@@ -1271,17 +1288,17 @@ out vec4 fragment_color;
 TERRAIN_DETAIL
 void main() {
     if (circle_shape > 4.5) {
-        if (outline_width > 0.0 && min((1.0-abs(local_position.x))*half_size.x,
-            (1.0-abs(local_position.y))*half_size.y) > outline_width) discard;
+        vec2 inset = (1.0-abs(local_position))*half_size;
+        if (outline_width > 0.0 && min(inset.x,inset.y)>outline_width) discard;
+        // Building selection brackets leave the center of each edge open for bars.
+        if (circle_shape > 5.5 && max(inset.x,inset.y)>clamp(min(half_size.x,half_size.y)*0.5,4.0,16.0)) discard;
         fragment_color = outline_width > 0.0 ? outline_color : fill_color;
         return;
     }
     if (circle_shape < -3.5) {
         ivec2 cell = clamp(ivec2(floor(world_position)), ivec2(0), terrain_size - ivec2(1));
         vec3 base = texelFetch(terrain_texture, cell, 0).rgb;
-        if (terrain_tile_size >= DETAIL_MIN_TILE) {
-            base = terrainPixel(base, cell, world_position);
-        }
+        base = terrainPixel(base, cell, world_position, terrain_tile_size >= DETAIL_MIN_TILE);
         fragment_color = vec4(base, 1.0);
         return;
     }

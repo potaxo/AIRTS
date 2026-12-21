@@ -24,7 +24,6 @@ from airts.contracts.commands import (
 from airts.contracts.spatial import Point, rectangle_region
 from airts.presentation.app import AirtsApp
 from airts.simulation import Simulation
-from airts.systems.movement import skip_crowded_waypoints
 
 
 def _show(
@@ -77,7 +76,7 @@ def test_crowded_waypoint_bridge_turn_in_gui() -> None:
         *(Point(57.5, y + 0.5) for y in range(29, 36)),
         *(Point(x + 0.5, 35.5) for x in range(58, 66)),
     ]
-    skip_crowded_waypoints(simulation, mover)
+    simulation.advance()
 
     _show(simulation, entity_ids, "Eight scouts preserve the crowded bridge turn.")
 

@@ -11,7 +11,15 @@ from airts.presentation.ui import theme
 from airts.presentation.ui.drawing import UiPainter
 from airts.simulation import Simulation
 
-_SETTINGS_HEIGHT = 230
+_SETTINGS_HEIGHT = 308
+_SETTINGS_WIDTH = 360
+
+
+def _settings_rect(view: MenusView) -> pygame.Rect:
+    panel = pygame.Rect(0, 0, _SETTINGS_WIDTH, _SETTINGS_HEIGHT)
+    panel.bottomright = (view.command_bar_rect.right - 10, view.command_bar_rect.top - 8)
+    panel.clamp_ip(pygame.Rect((0, 0), view.window_size))
+    return panel
 
 
 class MenusView(Protocol):
@@ -34,10 +42,10 @@ class MenusView(Protocol):
 
 
 def draw_performance_metrics(view: MenusView, screen: pygame.Surface) -> pygame.Rect:
-    x = view.command_bar_rect.x + 24
-    y = view.command_bar_rect.y - _SETTINGS_HEIGHT - 6 + 62
-    region = pygame.Rect(x, y, 248, 79)
-    screen.fill(theme.PANEL, region)
+    panel = _settings_rect(view)
+    x, y = panel.x + 16, panel.y + 91
+    region = pygame.Rect(x, y, panel.width - 32, 80)
+    screen.fill(theme.TRACK, region)
     metrics = view.presentation_metrics
     view.ui.small_text(
         screen,
@@ -72,37 +80,37 @@ def draw_settings(view: MenusView, screen: pygame.Surface) -> None:
     if view.developer_settings_open:
         draw_developer_settings(view, screen)
         return
-    x = view.command_bar_rect.x + 14
-    y = view.command_bar_rect.y - _SETTINGS_HEIGHT - 6
+    panel = _settings_rect(view)
+    x, y = panel.topleft
     view._settings_buttons.clear()
-    theme.panel(screen, pygame.Rect(x, y, 268, _SETTINGS_HEIGHT))
-    view.ui.small_text(
+    theme.panel(screen, panel)
+    view.ui.text(
         screen,
-        f"Resolution {view.window_size[0]} x {view.window_size[1]}",
-        (x + 10, y + 8),
+        f"Resolution   {view.window_size[0]} x {view.window_size[1]}",
+        (x + 14, y + 9),
         theme.TEXT,
     )
-    lower = pygame.Rect(x + 8, y + 30, 120, 24)
-    higher = pygame.Rect(x + 140, y + 30, 120, 24)
+    lower = pygame.Rect(x + 10, y + 46, 166, 30)
+    higher = lower.move(174, 0)
+    theme.frame(screen, pygame.Rect(x + 10, y + 84, 340, 94), theme.TRACK)
     view.ui.button(screen, lower, "Lower")
     view.ui.button(screen, higher, "Higher")
     view._settings_buttons.extend(((lower, "resolution_lower"), (higher, "resolution_higher")))
     draw_performance_metrics(view, screen)
-    y += 142
+    y += 188
     for action, label in (
         ("developer_settings", "Developer settings >"),
         ("saves", "Save manager"),
         ("new", "New game"),
     ):
-        rectangle = pygame.Rect(x + 8, y, 252, 24)
+        rectangle = pygame.Rect(x + 10, y, 340, 32)
         view.ui.button(screen, rectangle, label)
         view._settings_buttons.append((rectangle, action))
-        y += 26
+        y += 38
 
 
 def draw_developer_settings(view: MenusView, screen: pygame.Surface) -> None:
-    panel = pygame.Rect(view.command_bar_rect.x + 14, view.command_bar_rect.y - 282, 336, 276)
-    panel.clamp_ip(screen.get_rect())
+    panel = _settings_rect(view).inflate(-24, -24)
     x, y = panel.topleft
     theme.panel(screen, panel)
     view._settings_buttons.clear()
@@ -139,30 +147,41 @@ def draw_developer_settings(view: MenusView, screen: pygame.Surface) -> None:
     view._settings_buttons.append((back, "settings_back"))
 
 
+def help_rect(view: MenusView) -> pygame.Rect:
+    rectangle = pygame.Rect(0, 0, 552, 410)
+    rectangle.center = view.canvas_rect.center
+    rectangle.clamp_ip(pygame.Rect((0, 0), view.window_size))
+    return rectangle
+
+
 def draw_help(view: MenusView, screen: pygame.Surface) -> None:
-    rectangle = pygame.Rect(
-        view.canvas_rect.x + 40,
-        80,
-        max(320, view.canvas_rect.width - 80),
-        316,
-    )
+    rectangle = help_rect(view)
     theme.panel(screen, rectangle)
-    view.ui.text(screen, "Controls", (rectangle.x + 18, rectangle.y + 16), theme.TEXT)
-    lines = (
-        "1 Select   2 Line   3 Rectangle   4 Freehand",
-        "Right-click Move/Attack or finish a line   Middle-drag Pan",
-        "Right-click gathers; Keep formation ON/OFF toggles strict move/attack formation.",
-        "WASD Camera   T Patrol   Y Defend   X Stop   H Hold",
-        "R Repair   Space Pause   Wheel Zoom",
-        "Minimap click/drag: Camera",
-        "Shift+Right-click Queue move   Shift+Left-click/drag Select",
-        "N Name   E Edit   U Retarget   [ ] Priority",
-        "Choose a selected type in the right rail to show its actions.",
+    x, y = rectangle.x + 16, rectangle.y
+    view.ui.text(screen, "Controls", (x, y + 9), theme.TEXT)
+    view.ui.small_text(screen, "Click to close", (rectangle.right - 159, y + 11), theme.ACCENT)
+    rows = (
+        ("1   2   3   4", "Select, line, rectangle, freehand"),
+        ("WASD  /  Middle drag", "Pan the camera"),
+        ("Wheel  /  Minimap", "Zoom  /  Click or drag to center"),
+        ("Right-click", "Move, gather, attack or finish a line"),
+        ("Shift + Right-click", "Queue a move"),
+        ("Shift + Click or drag", "Add to the selection"),
+        ("Keep formation", "Toggle strict move and attack formation"),
+        ("T  /  Y  /  R", "Patrol  /  Defend  /  Repair"),
+        ("X  /  H  /  Space", "Stop  /  Hold  /  Pause"),
+        ("N  /  E  /  U", "Name  /  Edit  /  Retarget"),
+        ("[   ]", "Change priority"),
+        ("Selection panel", "Choose a type to see its actions"),
     )
-    for index, line in enumerate(lines):
+    for index, (keys, action) in enumerate(rows):
+        top = y + 48 + index * 29
+        if index % 2 == 0:
+            screen.fill(theme.TRACK, (x - 5, top, rectangle.width - 22, 29))
+        view.ui.small_text(screen, keys, (x, top + 6), theme.CYAN)
         view.ui.small_text(
             screen,
-            line,
-            (rectangle.x + 18, rectangle.y + 55 + index * 28),
+            action,
+            (x + 172, top + 6),
             theme.MUTED,
         )

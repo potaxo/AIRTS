@@ -17,7 +17,6 @@ from airts.presentation.palette import (
     PROJECTILE_COLORS,
     RECLAIM_COLOR,
     REPAIR_COLOR,
-    TERRAIN_COLORS,
     WORK_BEAM_WIDTH,
     Color,
     match_color,
@@ -29,14 +28,15 @@ from airts.presentation.projectile_effects import (
     blast_circles,
     shell_visual_position,
 )
+from airts.presentation.ui import theme
 from airts.presentation.visuals.assets import SOFTWARE_DIRECTIONS, SpriteCache
 from airts.presentation.visuals.catalog import APPEARANCES, COMPOSITE_PATHS
 from airts.presentation.visuals.facing import FacingHistory
 from airts.presentation.visuals.terrain import (
     DETAIL_MIN_TILE,
     DETAIL_SIDE,
-    GRID_COLOR,
-    detailed_surface,
+    GRID_OPACITY,
+    terrain_surface,
 )
 from airts.presentation.visuals.work import tool_offset
 from airts.simulation import Simulation
@@ -174,13 +174,10 @@ class SoftwareRenderer:
         clip = screen.get_clip()
         game_map = view.simulation.game_map
         if self._map_surface is None:
-            self._map_surface = pygame.Surface((game_map.width, game_map.height))
-            for y, row in enumerate(game_map.terrain):
-                for x, terrain in enumerate(row):
-                    self._map_surface.set_at((x, y), TERRAIN_COLORS[terrain])
+            self._map_surface = terrain_surface(game_map, detailed=False)
         detailed = tile >= DETAIL_MIN_TILE
         if detailed and self._map_detail_surface is None:
-            self._map_detail_surface = detailed_surface(game_map)
+            self._map_detail_surface = terrain_surface(game_map, detailed=True)
         source = self._map_detail_surface if detailed else self._map_surface
         assert source is not None
         source_scale = DETAIL_SIDE if detailed else 1
@@ -201,7 +198,7 @@ class SoftwareRenderer:
             max(1, round(origin_x + right * tile) - start[0]),
             max(1, round(origin_y + bottom * tile) - start[1]),
         )
-        key = (tuple(crop), size, detailed, screen.get_bitsize(), screen.get_masks())
+        key = (tuple(crop), size, tile, detailed, screen.get_bitsize(), screen.get_masks())
         if key != self._viewport_terrain_key:
             patch = source.subsurface(crop)
             # Convert the small source once. Otherwise each redraw converts the
@@ -209,15 +206,21 @@ class SoftwareRenderer:
             if screen.get_bitsize() == 32 and not screen.get_masks()[3]:
                 patch = patch.convert(screen)
             self._scaled_map_surface = pygame.transform.scale(patch, size)
+            # Bake the faint grid into the cached crop, relative to the first cell.
+            shade = round(255 * (1 - GRID_OPACITY))
+            for x in range(((left + 7) // 8) * 8, right + 1, 8):
+                pixel = round(x * tile) - round(left * tile)
+                self._scaled_map_surface.fill(
+                    (shade,) * 3, (pixel, 0, 1, size[1]), pygame.BLEND_RGB_MULT
+                )
+            for y in range(((top + 7) // 8) * 8, bottom + 1, 8):
+                pixel = round(y * tile) - round(top * tile)
+                self._scaled_map_surface.fill(
+                    (shade,) * 3, (0, pixel, size[0], 1), pygame.BLEND_RGB_MULT
+                )
             self._viewport_terrain_key = key
         assert self._scaled_map_surface is not None
         screen.blit(self._scaled_map_surface, start)
-        for x in range(((left + 7) // 8) * 8, right + 1, 8):
-            pixel = round(origin_x + x * tile)
-            pygame.draw.line(screen, GRID_COLOR, (pixel, start[1]), (pixel, start[1] + size[1]))
-        for y in range(((top + 7) // 8) * 8, bottom + 1, 8):
-            pixel = round(origin_y + y * tile)
-            pygame.draw.line(screen, GRID_COLOR, (start[0], pixel), (start[0] + size[0], pixel))
 
     def draw_entities(self, view: SceneView, screen: pygame.Surface) -> None:
         colors = ENTITY_COLORS
@@ -402,7 +405,10 @@ class SoftwareRenderer:
             )
         screen.fblits(self._entity_blits)
         for rectangle in self._building_selection_rects:
-            pygame.draw.rect(screen, (255, 255, 255), rectangle.inflate(6, 6), 2)
+            bounds = rectangle.inflate(6, 6)
+            theme.brackets(
+                screen, bounds, (255, 255, 255), min(16, max(4, min(bounds.size) // 4)), 2
+            )
         if self._inspected_ring is not None:
             center, radius = self._inspected_ring
             pygame.draw.circle(screen, (255, 210, 90), center, radius + 3, 2)

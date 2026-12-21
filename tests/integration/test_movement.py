@@ -25,7 +25,7 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import Point, PointTarget
 from airts.navigation.collision.geometry import collision_radius
 from airts.simulation import Simulation
-from airts.systems.movement import position_clear, skip_crowded_waypoints
+from airts.systems.movement import position_clear
 from airts.world.entities import UnitState
 from airts.world.map import GameMap
 from airts.world.skirmish import create_skirmish_map
@@ -231,9 +231,9 @@ def test_stalled_lookahead_retains_a_turn_around_grazing_obstacles(
         simulation._movement_blocked.add(unit.entity_id)
     else:
         unit.no_progress_ticks = simulation.NO_PROGRESS_YIELD_TICKS
-    skip_crowded_waypoints(simulation, unit)
+    _advance_with_clearance(simulation)
     assert unit.path[0] == Point(8.5, 4.5)
-    _advance_with_clearance(simulation, 100)
+    _advance_with_clearance(simulation, 99)
     assert not unit.path
     assert unit.position.distance_to(Point(20.5, 5.1)) < 1e-8
 
@@ -456,7 +456,7 @@ def test_march_shares_weighted_detour_and_restores_through_save_and_replay(
         entity = simulation.entities[key]
         assert entity.move_target == expected[key]
         assert all(
-            simulation._routes.clear_segment(start, end, frozenset())
+            simulation._routes.disc_segment(start, end, frozenset(), 0.0, 1.0)
             for start, end in pairwise((entity.position, *entity.path))
         )
     assert simulation.execute(MoveCommand(ids, Point(4.5, 11.5), queued=True)).accepted

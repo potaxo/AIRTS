@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import ceil, floor, isclose
 from typing import TYPE_CHECKING
@@ -21,8 +22,8 @@ from airts.contracts.events import EventType
 from airts.contracts.spatial import Point, distance_to_target
 from airts.navigation.pathfinding import PathfindingError, PathResult, RouteAllowance, RouteDeferred
 from airts.navigation.spatial_index import GroupedSpatialIndex, SpatialIndex
-from airts.systems import automation_execution, combat_geometry, formations, movement
-from airts.world._numeric import FloatArray, IntArray
+from airts.systems import automation_execution, combat_geometry, formations, movement, opponent_ai
+from airts.world._numeric import FloatArray, IntArray, WordArray
 from airts.world.entities import (
     SHELL_BLAST_TICKS,
     Entity,
@@ -32,10 +33,33 @@ from airts.world.entities import (
     UnitState,
 )
 from airts.world.units.catalog import EntityKind
-from airts.world.visibility import GROUPED_VISIBILITY_MIN_SOURCES
+from airts.world.visibility import unpack_masks
 
 if TYPE_CHECKING:
     from airts.simulation import Simulation
+
+
+type BattleQuery = Callable[
+    [int, int, FloatArray, IntArray, FloatArray, list[list[bool]]], tuple[IntArray, WordArray]
+]
+
+
+class CombatWorkspace:
+    """Derived per-tick scratch. The projectile pass rebuilds incoming damage."""
+
+    def __init__(self) -> None:
+        self.incoming: dict[str, dict[str, int]] = defaultdict(dict)
+        self.rows = np.empty((0, 3), dtype=np.float64)
+        self.groups = np.empty(0, dtype=np.int64)
+        self.radii = np.empty(0, dtype=np.float64)
+
+    def prepare(self, count: int) -> tuple[FloatArray, IntArray, FloatArray]:
+        if count > len(self.rows):
+            capacity = max(128, count, 2 * len(self.rows))
+            self.rows = np.empty((capacity, 3), dtype=np.float64)
+            self.groups = np.empty(capacity, dtype=np.int64)
+            self.radii = np.empty(capacity, dtype=np.float64)
+        return self.rows[:count], self.groups[:count], self.radii[:count]
 
 
 @dataclass(slots=True)
@@ -63,41 +87,50 @@ _INTERACTION_LIMIT_SQUARED = {
 }
 
 
-def _stop_to_fire(entity: Entity) -> None:
+def _stop_approach(entity: Entity) -> None:
     if entity.path or entity.move_target is not None:
         entity.path.clear()
         entity.move_target = None
         movement.reset_movement_liveness(entity)
-    entity.state = UnitState.ATTACKING
+    entity.state = UnitState.ATTACKING if entity.pursue_target else UnitState.MOVING
 
 
 def drive_combat(
-    simulation: Simulation, ordered_entities: list[Entity]
-) -> dict[str, FloatArray] | None:
+    simulation: Simulation,
+    ordered_entities: list[Entity],
+    owners: set[str],
+    pursuers: list[Entity],
+    query: BattleQuery | None = None,
+) -> dict[str, list[int]] | None:
     """Resolve combat and pass the same post-casualty numeric centers to visibility."""
     entities = simulation.entities
-    owners: set[str] = set()
     formation_attacks: dict[tuple[str, str], list[Entity]] = {}
     recent = simulation.tick - 2
     fresh_control = False
-    for entity in entities.values():
-        owners.add(entity.owner_id)
-        if entity.pursue_target:
-            if not fresh_control:
-                stamp = entity.last_player_control_tick
-                fresh_control = stamp is not None and stamp >= recent
-            if entity.formation_leg is not None:
-                assert entity.formation_group is not None and entity.attack_target_id is not None
-                formation_attacks.setdefault(
-                    (entity.formation_group, entity.attack_target_id), []
-                ).append(entity)
+    # The survivor scan provides only pursuers with control history or a formation leg.
+    for entity in pursuers:
+        if not fresh_control:
+            stamp = entity.last_player_control_tick
+            fresh_control = stamp is not None and stamp >= recent
+        if entity.formation_leg is not None:
+            assert entity.formation_group is not None and entity.attack_target_id is not None
+            formation_attacks.setdefault(
+                (entity.formation_group, entity.attack_target_id), []
+            ).append(entity)
     budget = _AttackRouteBudget(
         simulation._routes.automation_allowance(simulation.COMBAT_PATH_BUDGET, search_limit=8_192),
         attempts=1_024 if fresh_control else 256,
     )
+    turn = simulation.tick if fresh_control else opponent_ai.pursuit_turn(simulation)
+    if turn is None:
+        # Keep direct segments, settled paths and firing available on tactical turns.
+        budget.search.search_remaining = 0
+        turn = simulation.tick
     if formation_attacks:
-        _drive_formation_attacks(simulation, budget, formation_attacks)
-    if len(owners) <= 1:
+        _drive_formation_attacks(simulation, budget, formation_attacks, turn)
+    if len(owners) <= 1 and not any(
+        unit.attack_gather_point is not None and not unit.pursue_target for unit in ordered_entities
+    ):
         for entity in simulation.entities.values():
             if entity.attack_cooldown > 0:
                 entity.attack_cooldown -= 1
@@ -105,8 +138,8 @@ def drive_combat(
     supporters: dict[str, list[Entity]] = defaultdict(list)
     nearest_enemies: dict[str, str] = {}
     firing_targets: dict[str, Entity] = {}
-    route_groups: dict[tuple[str, float], list[int]] = defaultdict(list)
-    pending_groups: dict[tuple[str, float], tuple[IntArray, tuple[Point, ...]]] = {}
+    route_groups: dict[tuple[str | Point, float], list[int]] = defaultdict(list)
+    pending_groups: dict[tuple[str | Point, float], tuple[IntArray, tuple[Point, ...]]] = {}
     blocked_routes: set[str] = set()
     interaction_cache: dict[str, frozenset[tuple[int, int]]] = {}
     fired: dict[str, str] = {}
@@ -118,9 +151,8 @@ def drive_combat(
     }
     locks: dict[str, dict[str, tuple[Entity, Point, float]]] = defaultdict(dict)
     keys: list[str] = []
-    profiles = {kind: kind.profile for kind in EntityKind}
-    rows = np.empty((len(ordered_entities), 4), dtype=np.float64)
-    radii = np.empty(len(ordered_entities), dtype=np.float64)
+    workspace = simulation._combat_workspace
+    rows, group_numbers, radii = workspace.prepare(len(ordered_entities))
 
     def resolve(entity: Entity) -> tuple[Entity, Point, float] | None:
         target_id = entity.attack_target_id
@@ -134,19 +166,26 @@ def drive_combat(
             )
             return lock
         entity.attack_target_id = None
-        if candidate is not None and entity.attack_gather_point is not None:
-            entity.attack_gather_point = candidate.selection_position
+        if entity.pursue_target:
+            entity.attack_gather_point = None
         return None
+
+    def arrive(entity: Entity) -> None:
+        entity.attack_gather_point = None
+        if entity.path:
+            entity.path.clear()
+            movement.finish_path(simulation, entity)
+        entity.state = UnitState.STANDBY
 
     queries_pending = _native.combat(
         ordered_entities,
-        profiles,
+        {kind: kind.profile for kind in EntityKind},
         labels,
         rows,
         simulation.TICKS_PER_SECOND,
         locks,
         resolve,
-        _stop_to_fire,
+        _stop_approach,
         OrderKind.ATTACK,
         lambda target: _interaction_cells(simulation, target, interaction_cache),
         supporters,
@@ -154,9 +193,36 @@ def drive_combat(
         route_groups,
         keys,
         radii,
+        group_numbers,
+        simulation.assignments,
+        simulation.tick - simulation.COMBAT_SUPPORT_MANUAL_COOLDOWN_TICKS,
+        UnitState.STANDBY,
+        arrive,
     )
-    group_numbers = rows[:, 3].astype(np.int64)
-    if queries_pending:
+    masks = None
+    width, height = simulation.game_map.width, simulation.game_map.height
+    # Bound dispatch and storage for the dense compute grid. Unbounded/sparse
+    # maps retain the general spatial index and small batches avoid GPU sync.
+    if (
+        query is not None
+        and queries_pending
+        and len(owners) > 1
+        and 4096 <= len(keys) <= 1_000_000
+        and len(groups) <= 16
+        and max(64, width) * height * len(groups) <= 16_777_216
+    ):
+        targets, words = query(
+            width,
+            height,
+            rows,
+            group_numbers,
+            radii,
+            [[other in hostiles[owner] for other in groups] for owner in groups],
+        )
+        for row in np.flatnonzero(targets >= 0).tolist():
+            nearest_enemies[keys[row]] = keys[targets[row]]
+        masks = {owner: unpack_masks(words[label]) for owner, label in labels.items()}
+    elif queries_pending and len(owners) > 1:
         owner_index = simulation._combat_index
         if owner_index is None:
             owner_index = GroupedSpatialIndex()
@@ -168,22 +234,19 @@ def drive_combat(
             selected = np.flatnonzero((group_numbers == label) & (radii >= 0))
             if not len(selected):
                 continue
-            queries = rows[selected, :3]
+            queries = rows[selected]
             queries[:, 2] = radii[selected]
-            nearest_enemies.update(
-                (keys[i], candidate)
-                for i, candidate in zip(
-                    selected.tolist(),
-                    owner_index.nearest_many_array(queries, hostiles[owner]),
-                    strict=True,
-                )
-                if candidate is not None
-            )
+            for row, candidate in owner_index.nearest_matches(queries, hostiles[owner]):
+                nearest_enemies[keys[selected[row]]] = candidate
     obstacles = simulation._building_cells() if route_groups else frozenset()
     for group, seekers in route_groups.items():
-        target_id, _ = group
-        goals = combat_geometry.firing_approach_points(
-            simulation, ordered_entities[seekers[0]], entities[target_id]
+        destination, radius = group
+        goals = (
+            combat_geometry.arrival_points(simulation, destination, radius, obstacles)
+            if isinstance(destination, Point)
+            else combat_geometry.firing_approach_points(
+                simulation, ordered_entities[seekers[0]], entities[destination]
+            )
         )
         members = np.asarray(seekers, dtype=np.int64)
         reachable = simulation._routes.can_reach_many(rows[members, :2], goals, obstacles)
@@ -194,9 +257,16 @@ def drive_combat(
             pending_groups[group] = members, goals
     # A route claim admits a shared target/range group, not a single follower.
     # Rotate groups for fairness; a newly issued player order gets first response.
-    ordered = sorted(pending_groups)
+    ordered = sorted(
+        pending_groups,
+        key=lambda item: (
+            (0, item[0], item[1])
+            if isinstance(item[0], str)
+            else (1, item[0].y, item[0].x, item[1])
+        ),
+    )
     if ordered:
-        offset = simulation.tick % len(ordered)
+        offset = turn % len(ordered)
         ordered = ordered[offset:] + ordered[:offset]
     if fresh_control and len(ordered) > 1:
         ordered.sort(
@@ -211,15 +281,19 @@ def drive_combat(
     for group in ordered:
         if budget.attempts <= 0 or budget.cells <= 0 or not simulation._routes.claim_combat_route():
             break
-        target_id, _ = group
+        destination, _ = group
         members, goals = pending_groups[group]
         # Members are in stable ID order. Let the rotating leader search first,
         # then prefer closer followers that can use the settled reverse field.
-        center = entities[target_id].selection_position
+        center = (
+            destination
+            if isinstance(destination, Point)
+            else entities[destination].selection_position
+        )
         starts = rows[members, :2]
         offsets_x, offsets_y = starts[:, 0] - center.x, starts[:, 1] - center.y
         distances = offsets_x * offsets_x + offsets_y * offsets_y
-        distances[simulation.tick % len(members)] = -1.0
+        distances[turn % len(members)] = -1.0
         order = np.argsort(distances, kind="stable")
         # All members contribute to the approach center, but only the admitted
         # prefix needs Python objects for route submission.
@@ -229,6 +303,7 @@ def drive_combat(
         _route_attack_group(
             simulation, [ordered_entities[i] for i in admitted], origin, goals, budget
         )
+    incoming = workspace.incoming
     # Only candidates and failed routes need the firing pass. Stable ID order
     # retains projectile IDs and diagnostic/event order across save restoration.
     for entity_id in sorted(firing_targets.keys() | nearest_enemies.keys() | blocked_routes):
@@ -255,13 +330,40 @@ def drive_combat(
             continue
         if not attacker.pursue_target:
             attacker.attack_target_id = firing_target.entity_id
-        if attacker.attack_cooldown:
+        profile = attacker.kind.profile
+        speed = profile.projectile_speed
+        if attacker.attack_cooldown or speed <= 0:
             continue
-        speed = attacker.kind.profile.projectile_speed
-        if speed <= 0:
-            continue
+        if not profile.splash_radius:
+            # Explicit human focus wins. An AI can fire past a covered target
+            # without releasing its strategic lock or changing its route.
+            damage = incoming[attacker.owner_id]
+            if damage.get(firing_target.entity_id, 0) >= firing_target.health:
+                # Support and patrol pursuit have no commanded gather point.
+                # Stationary weapons instead retain an in-range attack lock.
+                focused = (
+                    attacker.owner_id not in simulation.opponents
+                    and (
+                        attacker.pursue_target
+                        and attacker.attack_gather_point is not None
+                        or not profile.movable
+                        and attacker.state is UnitState.ATTACKING
+                    )
+                    and entity_id in firing_targets
+                )
+                if not focused:
+                    alternative = _open_target(
+                        simulation, attacker, damage, hostiles[attacker.owner_id]
+                    )
+                    if alternative is None:
+                        continue
+                    firing_target = alternative
+                    if not attacker.pursue_target:
+                        attacker.attack_target_id = firing_target.entity_id
+            key = firing_target.entity_id
+            damage[key] = damage.get(key, 0) + profile.attack_damage
         destination = firing_target.selection_position
-        if attacker.kind.profile.splash_radius > 0:
+        if profile.splash_radius > 0:
             destination = combat_geometry.predicted_impact_point(
                 attacker_position,
                 destination,
@@ -280,12 +382,12 @@ def drive_combat(
             weapon_kind=attacker.kind,
             position=attacker_position,
             destination=destination,
-            damage=attacker.kind.profile.attack_damage,
+            damage=profile.attack_damage,
             speed=speed,
         )
         simulation.projectiles[projectile_id] = projectile
         fired[entity_id] = firing_target.entity_id
-        attacker.attack_cooldown = attacker.kind.profile.attack_interval_ticks
+        attacker.attack_cooldown = profile.attack_interval_ticks
         simulation.events.record(
             simulation.tick,
             EventType.PROJECTILE_LAUNCHED,
@@ -296,18 +398,48 @@ def drive_combat(
             position=[projectile.position.x, projectile.position.y],
         )
     _join_nearby_combat(simulation, supporters, fired)
-    if len(keys) < GROUPED_VISIBILITY_MIN_SOURCES:
-        return None
-    return {owner: rows[group_numbers == label, :3] for owner, label in labels.items()}
+    if masks is not None:
+        return masks
+    return {
+        owner: simulation.visibility.source_masks(owner, rows[group_numbers == label])
+        for owner, label in labels.items()
+    }
+
+
+def _open_target(
+    simulation: Simulation, attacker: Entity, incoming: dict[str, int], hostiles: tuple[str, ...]
+) -> Entity | None:
+    """Search locally only when the normal CPU/GPU choice has lethal fire incoming."""
+    center = attacker.selection_position
+    reach = attacker.kind.profile.attack_range
+    candidates = simulation.occupancy.occupants_in(
+        floor(center.x - reach),
+        floor(center.y - reach),
+        floor(center.x + reach) + 1,
+        floor(center.y + reach) + 1,
+    )
+    best: Entity | None = None
+    limit = reach * reach
+    for key in candidates:
+        unit = simulation.entities[key]
+        if unit.owner_id not in hostiles or incoming.get(key, 0) >= unit.health:
+            continue
+        point = unit.selection_position
+        dx, dy = point.x - center.x, point.y - center.y
+        distance = dx * dx + dy * dy
+        if distance < limit or distance == limit and (best is None or key < best.entity_id):
+            limit, best = distance, unit
+    return best
 
 
 def _drive_formation_attacks(
     simulation: Simulation,
     budget: _AttackRouteBudget,
     groups: dict[tuple[str, str], list[Entity]],
+    turn: int,
 ) -> None:
     ordered = sorted(groups.items())
-    offset = simulation.tick % len(ordered)
+    offset = turn % len(ordered)
     for (_, target_id), members in ordered[offset:] + ordered[:offset]:
         if budget.attempts <= 0 or budget.cells <= 0:
             break
@@ -362,7 +494,7 @@ def _drive_formation_attacks(
                 else:
                     entity.state = UnitState.ATTACKING
         if pending:
-            offset = simulation.tick % len(pending)
+            offset = turn % len(pending)
             pending = pending[offset:] + pending[:offset]
         if pending and not claimed and not simulation._routes.claim_combat_route():
             break
@@ -410,8 +542,11 @@ def _join_nearby_combat(
     if not fired:
         return
     sources_by_owner: dict[str, dict[str, Point]] = {}
-    for key in fired:
+    incoming = simulation._combat_workspace.incoming
+    for key, target_id in fired.items():
         source_owner = simulation.entities[key].owner_id
+        if incoming[source_owner].get(target_id, 0) >= simulation.entities[target_id].health:
+            continue
         sources_by_owner.setdefault(source_owner, {})[key] = simulation.entities[
             key
         ].selection_position
@@ -426,40 +561,22 @@ def _join_nearby_combat(
         }
         if not sources:
             continue
-        eligible = []
+        # The native scan keeps the original ID order and excludes protected
+        # manual orders. Assigned units still require live controller checks.
+        ids = []
         for entity in supporters[owner]:
             key = entity.entity_id
-            if (
-                key not in fired
-                and entity.formation_leg is None
-                and entity.hold_anchor is None
-                and (
-                    entity.last_player_control_tick is None
-                    or simulation.tick - entity.last_player_control_tick
-                    >= simulation.COMBAT_SUPPORT_MANUAL_COOLDOWN_TICKS
-                )
-            ):
-                assigned = simulation.assignments.get(key)
-                if assigned is not None:
-                    automation = simulation.automations[assigned]
-                    if automation.status is not AutomationStatus.ACTIVE or automation.kind not in {
-                        AutomationKind.PATROL,
-                        AutomationKind.DEFEND,
-                    }:
-                        continue
-                elif (
-                    entity.path
-                    or entity.move_target is not None
-                    or entity.order_queue
-                    or entity.repair_target_id is not None
-                    or entity.reclaim_target_id is not None
-                ):
-                    # Finite work keeps control for its entire lifetime, including
-                    # deferred FIFO dispatch. This applies to every control source;
-                    # passive in-range fire above never changes its locomotion.
+            if key in fired:
+                continue
+            assigned = simulation.assignments.get(key)
+            if assigned is not None:
+                automation = simulation.automations[assigned]
+                if automation.status is not AutomationStatus.ACTIVE or automation.kind not in {
+                    AutomationKind.PATROL,
+                    AutomationKind.DEFEND,
+                }:
                     continue
-                eligible.append(key)
-        ids = sorted(eligible)
+            ids.append(key)
         if not ids:
             continue
         nearby = SpatialIndex(sources).nearest_many(
@@ -516,6 +633,8 @@ def _join_nearby_combat(
 def drive_projectiles(simulation: Simulation) -> None:
     """Advance live projectiles and retain bounded visual traces."""
 
+    incoming = simulation._combat_workspace.incoming
+    incoming.clear()
     with simulation._batch_entity_removals():
         simulation.projectile_traces = [
             trace for trace in simulation.projectile_traces if trace.expires_tick > simulation.tick
@@ -549,6 +668,10 @@ def drive_projectiles(simulation: Simulation) -> None:
                 else:
                     impact_projectile(simulation, projectile, target)
                 continue
+            if target is not None:
+                damage = incoming[projectile.owner_id]
+                key = target.entity_id
+                damage[key] = damage.get(key, 0) + projectile.damage
             fraction = maximum_step / distance
             projectile.position = Point(
                 projectile.position.x + (destination.x - projectile.position.x) * fraction,
@@ -692,7 +815,14 @@ def _route_attack_group(
                 attacker.state = UnitState.WAITING
                 continue
         budget.account(path)
-        movement.start_path(simulation, attacker, point, path, "combat", UnitState.ATTACKING)
+        movement.start_path(
+            simulation,
+            attacker,
+            point,
+            path,
+            "combat",
+            UnitState.ATTACKING if attacker.pursue_target else UnitState.MOVING,
+        )
 
 
 def _interaction_cells(

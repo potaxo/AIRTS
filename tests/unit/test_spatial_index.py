@@ -2,13 +2,57 @@
 
 from __future__ import annotations
 
+import gc
+from copy import deepcopy
+from math import hypot
 from random import Random
 
 import numpy as np
 import pytest
 
 from airts.contracts.spatial import Point
-from airts.navigation.spatial_index import GroupedSpatialIndex, SpatialIndex
+from airts.navigation.spatial_index import GroupedSpatialIndex, SpatialIndex, SpatialSnapshot
+from airts.world._numeric import point_coordinates
+
+
+def test_point_coordinates_fill_reused_rows_in_order_and_validate_output() -> None:
+    points = (Point(-0.0, 2.5), Point(3.125, 1.0))
+    rows = np.empty((2, 2))
+    assert point_coordinates(points, rows) is rows
+    np.testing.assert_array_equal(rows, [[0, 2.5], [3.125, 1]])
+    assert np.signbit(rows[0, 0])
+    assert point_coordinates([]).shape == (0, 2)
+    with pytest.raises(ValueError):
+        point_coordinates(points, rows[:1])
+
+
+def test_point_is_an_immutable_numeric_leaf_with_stable_geometry() -> None:
+    point = Point(x=-0.0, y=2)
+    assert not gc.is_tracked(point)
+    assert {point: "here"}[Point(0, 2.0)] == "here"
+    assert deepcopy(point) == point
+    with pytest.raises(AttributeError):
+        point.x = 3
+    for x in range(1, 32):
+        other = Point(x / 10, 2.625)
+        assert point.distance_to(other) == hypot(other.x, other.y - 2)
+
+
+@pytest.mark.parametrize("spread", [1.0, 100_000.0])
+def test_packed_snapshot_retains_radius_boundaries_id_order_and_empty_batches(
+    spread: float,
+) -> None:
+    xy = np.array([[spread, 0], [-spread, 0]], dtype=float)
+    snapshot = SpatialSnapshot(("a", "b"), xy)
+    assert snapshot.nearest(Point(0, 0), spread) == "a"
+    assert snapshot.nearby(Point(0, 0), spread) == ("a", "b")
+    batch = np.array([[0, 0, spread], [0, 0, spread / 2], [spread, 0, 0]])
+    assert snapshot.any_many_array(batch).tolist() == [True, False, True]
+    assert snapshot.any_many_array(batch[:0]).size == 0
+    with pytest.raises(ValueError):
+        snapshot.any_many_array(xy)
+    with pytest.raises(ValueError):
+        SpatialSnapshot(("a",), xy)
 
 
 def test_spatial_index_queries_and_updates_in_stable_id_order() -> None:
@@ -39,10 +83,14 @@ def test_grouped_batches_preserve_hostility_radius_and_id_ties(spread: float) ->
     index = GroupedSpatialIndex()
     _refresh(index, groups)
     queries = np.asarray([(0.0, 0.0, spread), (0.0, 0.0, spread / 2)] * 1_025)
-    assert index.nearest_many_array(queries, ("b", "a")) == ("a1", None) * 1_025
-    assert index.nearest_many_array(queries, ()) == (None,) * len(queries)
+    assert list(index.nearest_matches(queries, ("b", "a"))) == [
+        (i, "a1") for i in range(0, len(queries), 2)
+    ]
+    assert list(index.nearest_matches(queries, ())) == []
     # A different allowed set reuses coordinates without retaining prior results.
-    assert index.nearest_many_array(queries, ("ally",)) == ("near",) * len(queries)
+    assert list(index.nearest_matches(queries, ("ally",))) == list(
+        enumerate(["near"] * len(queries))
+    )
 
 
 @pytest.mark.parametrize("spread", (1.0, 100_000.0))
@@ -109,7 +157,9 @@ def test_grouped_refresh_reuses_storage_and_handles_birth_death_team_and_sparse_
                     if position.distance_to(point) <= radius
                 ]
                 expected.append(min(candidates)[1] if candidates else None)
-            assert index.nearest_many_array(queries, allowed) == tuple(expected)
+            assert list(index.nearest_matches(queries, allowed)) == [
+                (i, key) for i, key in enumerate(expected) if key is not None
+            ]
 
 
 def test_large_native_query_batches_match_partitioned_serial_queries() -> None:

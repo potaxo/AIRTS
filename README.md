@@ -14,7 +14,10 @@ is planned; the playable game currently uses mouse/keyboard controls and rule-ba
 Use Windows, PowerShell, and 64-bit CPython 3.13 with its headers and import library.
 Source installs compile the C++17 simulation extension. Install Visual Studio Build Tools
 with Desktop development with C++ or put a 64-bit MinGW-w64 UCRT `g++` on PATH.
-The default renderer requires an OpenGL 3.3-compatible graphics driver. From the repository root:
+The default renderer requires an OpenGL 3.3-compatible graphics driver. For large battles
+the app also uses GPU visibility and targeting when the driver supports the required
+[compute extensions](src/airts/presentation/battle_compute.py). Headless simulations use
+the CPU by default. From the repository root:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -25,7 +28,7 @@ py -3.13 -m venv .venv
 Dependencies are declared in [pyproject.toml](pyproject.toml), including `pygame-ce`, ModernGL,
 NumPy, and Numba. The first simulation startup, or the first startup after kernel changes,
 can take several seconds while Numba compiles CPU kernels. Later launches reuse its disk cache.
-After changes under `native/`, close running game processes and rebuild with
+After changes under [src/native/](src/native/), close running game processes and rebuild with
 `.\.venv\Scripts\python -m pip install -e . --no-deps`. The packaged game includes
 the compiled extension and needs no compiler.
 
@@ -61,12 +64,14 @@ unit and building; armies continue fighting after their owner loses production.
 See [match and elimination rules](docs/milestones/opponents.md#skirmish-configuration-and-results).
 Use **Settings > New game** or `F2` to return to the cover and configure another match.
 
-The left panel shows resources, notices, pause/help controls, and your automations. The right
+The left panel shows resources, notices, pause/help controls, your automations and the match roster.
+Click the controls sheet to dismiss Help. The right
 **Selection** panel shows selected entities and their available actions. Enemy inspection also lists
 each selected faction's owner, team (in matches), and unit count. With a mixed selection, left-click
 a type row to narrow the selection to that type and reveal its controls; right-click
 a type row in a mixed selection of your units to remove that type from the selection. The bottom
-command bar shows actions available for the current selection and spatial target, plus **Settings**.
+command bar offers the same four modes as keys `1`–`4`, highlights the current mode and shows
+**Settings** and actions for the selection and spatial target. Narrow windows use shortcut labels.
 The minimap at the top of the right sidebar shows terrain, gold resource sites, and every army in team
 colors (green friendly/red enemy in the sandbox). Squares mark buildings; small dots mark units,
 with pale outlines for selected entities. The pale rectangle shows the camera's current view.
@@ -77,7 +82,8 @@ that does not fit a short window. The minimap stays fixed while those details sc
 
 Battle units/buildings use packaged pixel art with display-only turning and separate weapon layers.
 Art locations, regeneration and replacement are documented in the
-[appearance contract](docs/architecture/appearance.md); production portraits are not included.
+[appearance contract](docs/architecture/appearance.md). Selection, production and construction use
+icons derived from the same art. The selection panel shows combined health for a group.
 
 ### Selection, camera, and direct orders
 
@@ -149,6 +155,9 @@ Previously issued moves keep their destinations; enabling during pursuit coordin
 attack immediately. The cohort approaches as a formation and holds firing positions; rear ranks
 outside weapon range retain their slots. Building work and automations keep their own control rules.
 A strict destination must have room for the saved layout; otherwise the move is rejected.
+When a direct attack target dies, queued orders take priority. Otherwise ordinary attackers
+keep approaching its last position until within their own weapon range. They then wait in
+Standby, firing in range without chasing. A new order replaces Standby.
 Successful player unit orders also prevent automatic combat support from taking over those units
 for five seconds of game time; each new order restarts this micro window. Hold units never join
 automatic support until another order replaces Hold. Units can still fire at enemies in range.

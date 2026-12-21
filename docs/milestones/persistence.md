@@ -30,6 +30,10 @@ cannot recover missed history and must reject replay export before overwriting a
   patrol cursors, defense stations and arrival, routes, Hold anchors, recovery paths, obstacle
   snapshots, progress, retry and quiet timers, request age and release state. Requests use valid
   integer ticks. Release needs a request. Recovery needs an eligible owner and matching goal.
+- The JSON fields `route_ticks`, `no_progress_ticks`, `contact_wait_ticks`, `collision_pressure`
+  and `attack_cooldown` remain nonnegative integers. Their native storage accepts values up to
+  2⁶³ − 1, subject to gameplay limits. Reject larger values at load. Health remains an integer
+  bounded by the unit profile. Rebuild native rows, AI membership and coverage from live entities.
 - Validate live assignments and control claims. Terminal tasks can refer to destroyed entities.
   Finished repair members have returned control even if peers are still working.
 - Rebuild spatial and navigation indexes, income totals, field armies, contact graphs, decision
@@ -49,8 +53,19 @@ diagnostic, without automatic migration.
 | --- | --- |
 | Sandbox save v32 | Current write/read format |
 | Match save v26 | Current write/read format |
-| Sandbox replay v47 / match replay v53 | Current diagnostic formats and exact verification |
+| Sandbox replay v50 / match replay v57 | Current diagnostic formats and exact verification |
 | Other replay/save formats | Explicit rejection; old replays need their original implementation, with no automatic replay migration |
+
+Replay v50 (sandbox) and v57 (match) include directional patrol entry, lane turns and
+batch rotation. Existing patrol cursors and current paths resume under the new controller.
+Match replay also includes flanking orders, early pursuit release and covering withdrawals.
+These use existing squad destinations, phases and order queues. No new save fields are needed.
+Incoming damage and squad composition are rebuilt from live projectiles and units.
+Earlier replay tags require their original implementation. The current save tags remain
+readable. A mobile fighter's
+`attack_gather_point` without pursuit now records an unfinished approach after target loss
+in Moving or Waiting state. Standby has no travel route or pursuit. Both states use existing
+save fields. Older builds may reject new saves with those values.
 
 Change replay tags when an intentional simulation policy change invalidates supported recordings.
 Derived caches, internal scheduling and native rewrites alone need no version bump. Check each
