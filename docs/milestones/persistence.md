@@ -53,11 +53,12 @@ diagnostic, without automatic migration.
 | --- | --- |
 | Sandbox save v32 | Current write/read format |
 | Match save v26 | Current write/read format |
-| Sandbox replay v50 / match replay v57 | Current diagnostic formats and exact verification |
+| Sandbox replay v51 / match replay v58 | Current diagnostic formats and exact verification |
 | Other replay/save formats | Explicit rejection; old replays need their original implementation, with no automatic replay migration |
 
-Replay v50 (sandbox) and v57 (match) include directional patrol entry, lane turns and
-batch rotation. Existing patrol cursors and current paths resume under the new controller.
+Replay v51 (sandbox) and v58 (match) include directional patrol entry, batch rotation
+and the revised lane spacing and shortcut timing at shuttle turns. Existing patrol cursors
+and current paths resume under the new controller.
 Match replay also includes flanking orders, early pursuit release and covering withdrawals.
 These use existing squad destinations, phases and order queues. No new save fields are needed.
 Incoming damage and squad composition are rebuilt from live projectiles and units.

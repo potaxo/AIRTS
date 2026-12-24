@@ -39,8 +39,10 @@ if TYPE_CHECKING:
     from airts.simulation import Simulation
 
 
+type BattleResult = tuple[IntArray, WordArray]
 type BattleQuery = Callable[
-    [int, int, FloatArray, IntArray, FloatArray, list[list[bool]]], tuple[IntArray, WordArray]
+    [int, int, FloatArray, IntArray, FloatArray, list[list[bool]]],
+    BattleResult | Callable[[], BattleResult],
 ]
 
 
@@ -52,14 +54,16 @@ class CombatWorkspace:
         self.rows = np.empty((0, 3), dtype=np.float64)
         self.groups = np.empty(0, dtype=np.int64)
         self.radii = np.empty(0, dtype=np.float64)
+        self.supporters = np.empty(0, dtype=np.int64)
 
-    def prepare(self, count: int) -> tuple[FloatArray, IntArray, FloatArray]:
+    def prepare(self, count: int) -> tuple[FloatArray, IntArray, FloatArray, IntArray]:
         if count > len(self.rows):
             capacity = max(128, count, 2 * len(self.rows))
             self.rows = np.empty((capacity, 3), dtype=np.float64)
             self.groups = np.empty(capacity, dtype=np.int64)
             self.radii = np.empty(capacity, dtype=np.float64)
-        return self.rows[:count], self.groups[:count], self.radii[:count]
+            self.supporters = np.empty(capacity, dtype=np.int64)
+        return self.rows[:count], self.groups[:count], self.radii[:count], self.supporters[:count]
 
 
 @dataclass(slots=True)
@@ -135,7 +139,6 @@ def drive_combat(
             if entity.attack_cooldown > 0:
                 entity.attack_cooldown -= 1
         return None
-    supporters: dict[str, list[Entity]] = defaultdict(list)
     nearest_enemies: dict[str, str] = {}
     firing_targets: dict[str, Entity] = {}
     route_groups: dict[tuple[str | Point, float], list[int]] = defaultdict(list)
@@ -152,7 +155,7 @@ def drive_combat(
     locks: dict[str, dict[str, tuple[Entity, Point, float]]] = defaultdict(dict)
     keys: list[str] = []
     workspace = simulation._combat_workspace
-    rows, group_numbers, radii = workspace.prepare(len(ordered_entities))
+    rows, group_numbers, radii, supporters = workspace.prepare(len(ordered_entities))
 
     def resolve(entity: Entity) -> tuple[Entity, Point, float] | None:
         target_id = entity.attack_target_id
@@ -199,7 +202,7 @@ def drive_combat(
         UnitState.STANDBY,
         arrive,
     )
-    masks = None
+    batch = None
     width, height = simulation.game_map.width, simulation.game_map.height
     # Bound dispatch and storage for the dense compute grid. Unbounded/sparse
     # maps retain the general spatial index and small batches avoid GPU sync.
@@ -211,7 +214,7 @@ def drive_combat(
         and len(groups) <= 16
         and max(64, width) * height * len(groups) <= 16_777_216
     ):
-        targets, words = query(
+        batch = query(
             width,
             height,
             rows,
@@ -219,9 +222,6 @@ def drive_combat(
             radii,
             [[other in hostiles[owner] for other in groups] for owner in groups],
         )
-        for row in np.flatnonzero(targets >= 0).tolist():
-            nearest_enemies[keys[row]] = keys[targets[row]]
-        masks = {owner: unpack_masks(words[label]) for owner, label in labels.items()}
     elif queries_pending and len(owners) > 1:
         owner_index = simulation._combat_index
         if owner_index is None:
@@ -303,6 +303,14 @@ def drive_combat(
         _route_attack_group(
             simulation, [ordered_entities[i] for i in admitted], origin, goals, budget
         )
+    # Pursuit paths use existing locks and post-impact centers. Let device
+    # queries run during routing, then consume this tick's results before firing.
+    masks = None
+    if batch is not None:
+        targets, words = batch() if callable(batch) else batch
+        for row in np.flatnonzero(targets >= 0).tolist():
+            nearest_enemies[keys[row]] = keys[targets[row]]
+        masks = {owner: unpack_masks(words[label]) for owner, label in labels.items()}
     incoming = workspace.incoming
     # Only candidates and failed routes need the firing pass. Stable ID order
     # retains projectile IDs and diagnostic/event order across save restoration.
@@ -397,7 +405,7 @@ def drive_combat(
             damage=projectile.damage,
             position=[projectile.position.x, projectile.position.y],
         )
-    _join_nearby_combat(simulation, supporters, fired)
+    _join_nearby_combat(simulation, groups, keys, rows, supporters, fired)
     if masks is not None:
         return masks
     return {
@@ -536,7 +544,10 @@ def _drive_formation_attacks(
 
 def _join_nearby_combat(
     simulation: Simulation,
-    supporters: dict[str, list[Entity]],
+    groups: tuple[str, ...],
+    keys: list[str],
+    rows: FloatArray,
+    supporters: IntArray,
     fired: dict[str, str],
 ) -> None:
     if not fired:
@@ -550,8 +561,9 @@ def _join_nearby_combat(
         sources_by_owner.setdefault(source_owner, {})[key] = simulation.entities[
             key
         ].selection_position
-    for owner in sorted(supporters):
-        if not supporters[owner]:
+    for label, owner in enumerate(groups):
+        selected = np.flatnonzero(supporters == label)
+        if not len(selected):
             continue
         sources = {
             key: point
@@ -561,32 +573,16 @@ def _join_nearby_combat(
         }
         if not sources:
             continue
-        # The native scan keeps the original ID order and excludes protected
-        # manual orders. Assigned units still require live controller checks.
-        ids = []
-        for entity in supporters[owner]:
-            key = entity.entity_id
-            if key in fired:
-                continue
-            assigned = simulation.assignments.get(key)
-            if assigned is not None:
-                automation = simulation.automations[assigned]
-                if automation.status is not AutomationStatus.ACTIVE or automation.kind not in {
-                    AutomationKind.PATROL,
-                    AutomationKind.DEFEND,
-                }:
-                    continue
-            ids.append(key)
-        if not ids:
-            continue
-        nearby = SpatialIndex(sources).nearest_many(
-            tuple(
-                (simulation.entities[key].selection_position, simulation.COMBAT_SUPPORT_RADIUS)
-                for key in ids
-            )
-        )
-        for key, source in zip(ids, nearby, strict=True):
+        # Keep the native ID order and reuse the same post-impact centers.
+        # Only matches need live checks for firing and controller ownership.
+        queries = rows[selected]
+        queries[:, 2] = simulation.COMBAT_SUPPORT_RADIUS
+        nearby = SpatialIndex(sources).nearest_many_array(queries)
+        for index, source in enumerate(nearby):
             if source is None:
+                continue
+            key = keys[selected[index]]
+            if key in fired:
                 continue
             entity = simulation.entities[key]
             target = simulation.entities[fired[source]]

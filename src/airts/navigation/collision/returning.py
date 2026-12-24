@@ -266,14 +266,14 @@ def _project_anchor_gradient(
     # edges. This bounds active-set restarts, not a fixed number of world rounds.
     budget = 8 * (len(participants) + edges + degree_work)
     beginning = work[2]
-    original = candidate.copy()
+    # Projection reads the original direction until the final scatter.
     right = np.empty(edges, dtype=np.float64)
     active = np.zeros(edges, dtype=np.bool_)
     multipliers = np.zeros(edges, dtype=np.float64)
     residual = np.zeros(edges, dtype=np.float64)
     direction = np.zeros(edges, dtype=np.float64)
     product = np.zeros(edges, dtype=np.float64)
-    nodes = np.zeros_like(candidate)
+    nodes = np.empty_like(candidate)
     checks = 0
     right_norm = 0.0
     all_edges = np.arange(edges, dtype=np.int64)
@@ -281,8 +281,8 @@ def _project_anchor_gradient(
         a, b = first[edge], second[edge]
         right[edge] = (
             clearances[edge]
-            - normals[edge, 0] * (original[a, 0] - original[b, 0])
-            - normals[edge, 1] * (original[a, 1] - original[b, 1])
+            - normals[edge, 0] * (candidate[a, 0] - candidate[b, 0])
+            - normals[edge, 1] * (candidate[a, 1] - candidate[b, 1])
         )
         active[edge] = right[edge] > 1e-11
         if active[edge]:
@@ -369,8 +369,8 @@ def _project_anchor_gradient(
         first, second, normals, multipliers, all_edges, participants, nodes, product, work
     )
     for key in participants:
-        candidate[key, 0] = original[key, 0] + nodes[key, 0]
-        candidate[key, 1] = original[key, 1] + nodes[key, 1]
+        candidate[key, 0] += nodes[key, 0]
+        candidate[key, 1] += nodes[key, 1]
         work[2] += 1
     for edge in range(edges):
         binding[edge] = multipliers[edge] > 1e-12 or abs(right[edge] - product[edge]) <= 1e-9
@@ -484,26 +484,34 @@ def _return_anchors(
     The least common radial compensation supplies the missing normal slope;
     one shared scale preserves every internal, external and static certificate.
     """
-    if not bool(np.any(modes == 2)):
+    roots = np.flatnonzero(modes == 2)
+    if not len(roots):
         return 0
+    # Keep world indices for external constraints. Only initialize and revisit
+    # the participating rows, in the same ID order as the full sweeps.
     size = len(positions)
-    member_heads = np.full(size, -1, dtype=np.int64)
-    member_links = np.full(size, -1, dtype=np.int64)
-    for key in range(size):
+    members = np.flatnonzero(modes[regions] == 2)
+    member_heads = np.empty(size, dtype=np.int64)
+    member_links = np.empty(size, dtype=np.int64)
+    candidate = np.empty_like(seed)
+    fractions = np.empty(size, dtype=np.float64)
+    contacts = np.empty(size, dtype=np.int64)
+    centers = np.empty_like(positions)
+    contact_sizes = np.empty(size, dtype=np.int64)
+    compensation = np.empty(size, dtype=np.float64)
+    for root in roots:
+        member_heads[root] = -1
+    for key in members:
         root = regions[key]
-        if modes[root] == 2:
-            member_links[key], member_heads[root] = member_heads[root], key
-    candidate = seed.copy()
-    fractions = np.ones(size, dtype=np.float64)
+        member_links[key], member_heads[root] = member_heads[root], key
+        fractions[key] = 1.0
+        contacts[key] = key
+        centers[key, 0] = centers[key, 1] = 0.0
+        contact_sizes[key] = 0
+        compensation[key] = 0.0
     maximum_radius, maximum_step = float(radii.max()), float(speeds.max())
     checks = 0
-    contacts = np.arange(size, dtype=np.int64)
-    centers = np.zeros_like(positions)
-    contact_sizes = np.zeros(size, dtype=np.int64)
-    compensation = np.zeros(size, dtype=np.float64)
-    for root in range(size):
-        if member_heads[root] == -1:
-            continue
+    for root in roots:
         work[1] += 1
         rate = 1.0
         body_count = 0
@@ -697,10 +705,7 @@ def _return_anchors(
             member = member_links[member]
     # All directions are now known. Allocate a closing external gap once to
     # each participating region; scaling independent regions cannot overspend it.
-    for key in range(size):
-        root = regions[key]
-        if modes[root] != 2:
-            continue
+    for key in members:
         work[2] += 1
         neighbors = _neighbors(
             positions[key, 0],
@@ -717,7 +722,9 @@ def _return_anchors(
         work[0] += neighbors - 1
         for index in range(neighbors):
             other = scratch[index]
-            if other == key or (contacts[other] == contacts[key] and other >= key):
+            participating = modes[regions[other]] == 2
+            internal = participating and contacts[other] == contacts[key]
+            if internal and other >= key:
                 continue
             checks += 1
             work[2] += 1
@@ -727,25 +734,27 @@ def _return_anchors(
             change = nx * (candidate[key, 0] - seed[key, 0]) + ny * (
                 candidate[key, 1] - seed[key, 1]
             )
-            other_change = nx * (candidate[other, 0] - seed[other, 0]) + ny * (
-                candidate[other, 1] - seed[other, 1]
-            )
+            other_change = 0.0
+            if participating:
+                other_change = nx * (candidate[other, 0] - seed[other, 0]) + ny * (
+                    candidate[other, 1] - seed[other, 1]
+                )
             contact = contacts[key]
-            if contacts[other] == contact:
+            if internal:
                 closing = other_change - change
                 if closing > 1e-12:
                     fractions[contact] = min(fractions[contact], gap / closing)
             elif change < -1e-12:
                 closing = -change
-                if modes[regions[other]] == 2 and other_change > 0:
+                if other_change > 0:
                     gap *= closing / (closing + other_change)
                 fractions[contact] = min(fractions[contact], gap / closing)
-    decreases = np.zeros(size, dtype=np.float64)
-    squares = np.zeros(size, dtype=np.float64)
-    maximum_changes = np.zeros(size, dtype=np.float64)
-    for key in range(size):
-        if modes[regions[key]] != 2:
-            continue
+    decreases = np.empty(size, dtype=np.float64)
+    squares = np.empty(size, dtype=np.float64)
+    maximum_changes = np.empty(size, dtype=np.float64)
+    for root in roots:
+        decreases[root] = squares[root] = maximum_changes[root] = 0.0
+    for key in members:
         work[2] += 1
         contact = contacts[key]
         root = regions[key]
@@ -755,22 +764,21 @@ def _return_anchors(
             goals[key, 1] - positions[key, 1] - seed[key, 1]
         ) * dy
         squares[root] += dx * dx + dy * dy
-    for contact in range(size):
+    for contact in members:
         root = regions[contact]
-        if contacts[contact] == contact and modes[root] == 2 and squares[root] > 1e-24:
+        if contacts[contact] == contact and squares[root] > 1e-24:
             work[2] += 1
             fractions[contact] *= min(1.0, max(0.0, decreases[root] / squares[root]))
-    for key in range(size):
+    for key in members:
         root = regions[key]
-        if modes[root] == 2:
-            work[2] += 1
-            contact = contacts[key]
-            maximum_changes[root] = max(
-                maximum_changes[root],
-                fractions[contact]
-                * hypot(candidate[key, 0] - seed[key, 0], candidate[key, 1] - seed[key, 1]),
-            )
-    for root in range(size):
+        work[2] += 1
+        contact = contacts[key]
+        maximum_changes[root] = max(
+            maximum_changes[root],
+            fractions[contact]
+            * hypot(candidate[key, 0] - seed[key, 0], candidate[key, 1] - seed[key, 1]),
+        )
+    for root in roots:
         exhausted = True
         pending = False
         member = member_heads[root]
@@ -783,16 +791,14 @@ def _return_anchors(
                 member = member_links[member]
         else:
             exhausted = False
-        if modes[root] == 2 and (maximum_changes[root] <= 1e-8 or (pending and exhausted)):
+        if maximum_changes[root] <= 1e-8 or (pending and exhausted):
             # A completed opening ticket cannot pin every still-pending return
             # indefinitely. The caller retains genuine pending ages and clears
             # fulfilled requests before selecting another local opening body.
             modes[root] = 3
             work[3] += 1
-    for key in range(size):
-        root = regions[key]
-        if modes[root] == 2 or modes[root] == 3:
-            work[2] += 1
-            seed[key, 0] += fractions[contacts[key]] * (candidate[key, 0] - seed[key, 0])
-            seed[key, 1] += fractions[contacts[key]] * (candidate[key, 1] - seed[key, 1])
+    for key in members:
+        work[2] += 1
+        seed[key, 0] += fractions[contacts[key]] * (candidate[key, 0] - seed[key, 0])
+        seed[key, 1] += fractions[contacts[key]] * (candidate[key, 1] - seed[key, 1])
     return checks

@@ -60,12 +60,22 @@ sources, relevant construction jobs and eligible assets. Within a decision, reus
 same production queue scan for remaining costs, finite batches and continuous orders.
 Refresh production after a production order and construction reservations after a builder
 override. Never carry these snapshots across decisions.
+For placement, share connectivity for existing buildings and reservations. A builder
+outside a proposed footprint must reach its approach ring before entering it.
+Production lanes block placement but still allow travel.
 
 [Native automation](../../src/native/automation.cpp) screens patrol turns, stalled members,
-defense stations and retaliation candidates from the current tick. Python owns reactions,
-route admission and cursor changes. Query live grid occupants for narrow patrols and defenses.
+defense stations and retaliation candidates from the current tick. Accumulate the bounds of
+responding stations in that scan. Python owns reactions, route admission and cursor changes.
+Query live grid occupants for narrow patrols and defenses.
 A local result never replaces a whole-owner index. Occupancy queries and factory exits use the
 same clipped half-open cell bounds. Recheck after spawns before serving another group.
+
+For a blocked factory, keep one overlapping body per statically open exit. A change in the
+product kind, a missing blocker or a change in its kind or exact position requires a fresh
+clearance check. Never reuse a successful placement. Building changes and restoration discard
+these records and the static repair service areas. Check mobile occupancy and reservations
+against live state when assigning a repair slot.
 
 Direct attacks and ready FIFO attacks share command validation and override cleanup.
 Commit the resulting attack intents in a batch. On target loss, the assignment owner
@@ -89,8 +99,13 @@ Leave the caller, display thread and process mask unchanged. Large contact, wayp
 spatial query batches share up to 12 lanes including the caller. Independent A* searches
 use at most four scratch grids. Parallel screening reads fixed geometry and intents. Apply
 pressure, joint corrections and final trajectory checks in the original serial order.
-Each screening worker gathers its own sorted rows using the original speed caps, then
-computes normals and masks for prediction, joint release and final clearance together.
+Screen sorted neighbors using the original speed caps. Store the union of pairs
+needed for prediction, joint release and final clearance with one normal and length
+per retained pair. Medium crowds reuse those rows on the calling thread when at least
+half are actively moving. Otherwise query neighbors on demand.
+Either a full gather buffer or excess retained pairs requires a complete bucket query.
+For joint return, initialize only participating contact rows. External neighbors still
+constrain the blend through their certified displacement.
 Defer a prediction row only when no contact needs correction and both sides are at rest.
 Yielding wakes nearby buckets before the next pair, including for the second sweep.
 Restoring a promoted leader to passive status preserves its displacement cap, so final
@@ -98,15 +113,17 @@ clearance can reuse the wall planes.
 Test four sidestep candidates in one traversal of the ordered planes, reusing clipped
 intervals and scoring the results in the original order.
 Cull a clearance constraint only outside both displacement caps with numeric margin.
-An overflowing row still uses a complete bucket query.
 
 [Route expansion](../../src/native/routes.cpp) shares one indexed heap algorithm between
 resumable Dijkstra fields and private A* searches. Keep cost and cell ID ties stable and
-charge every expansion. Group cold recovery requests by destination cell and exact
-obstacle mask within one batch. Start at the farthest estimated origin, keep settled
-costs and predecessors, and recompute the open heap's priorities for each unsettled
-origin. Clear the scratch grid before the next group. Apply results in request order
-with each request's exact endpoint. Gathering and AI placement
+charge every expansion. Group recovery requests by destination cell and obstacle mask.
+Keep each search on one private grid during a batch. Start at the farthest estimated origin
+and recompute open priorities when the requested origin changes. Reuse the frontier and
+settled predecessors across ticks for matching requests. Clear the touched cells when
+repurposing a grid. A building edit preserves searches only if the changed cells and their
+four-neighbor halo are untouched. Apply results in request order with each request's exact
+endpoint. For group movement, follow the shared field to the first eligible visible branch
+and retain the compensated cost through the individual tail. Gathering and AI placement
 use the same four-neighbor component labels as pursuit for a given obstacle mask.
 Choose a passable gathering anchor before requesting its component. A blocked anchor
 is invalid. A building change patches a copy of the old obstacle mask. For waypoint
@@ -120,7 +137,10 @@ Reset the active grid, target and visibility buffers on the GPU before each batc
 Compute one grid and per-owner visibility masks from the post-impact rows, then query
 hostile targets against the completed grid. Use double precision and resolve equal
 distances by ascending entity ID.
-Read both results before firing. The simulation remains the only writer of combat, exploration
+Submit the dispatch on WGL before routing existing pursuit orders. Collect the sole
+outstanding batch on the same worker before firing. Reuse post-impact centers and
+owner labels for support candidates, checking live assignments before recruitment.
+The simulation remains the only writer of combat, exploration
 and observation history. No graphics objects enter saves or persist on the simulation.
 
 Select this path for 4,096–1,000,000 rows with pending queries, at most 16 owners and a

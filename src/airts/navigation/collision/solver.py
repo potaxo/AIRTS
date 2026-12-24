@@ -26,7 +26,13 @@ from airts.navigation.collision.returning import (
     _recovery_regions,
     _return_anchors,
 )
-from airts.world._numeric import BoolArray, FloatArray, IntArray, run_dense_chunks
+from airts.world._numeric import (
+    DENSE_QUERY_MIN_ROWS,
+    BoolArray,
+    FloatArray,
+    IntArray,
+    run_dense_chunks,
+)
 
 
 class ContactScratch:
@@ -154,7 +160,10 @@ def advance_positions(
         def screen(_: int, start: int, stop: int) -> None:
             _native.screen_contacts(inputs, start, stop, moving, fringe_step, speeds)
 
-        run_dense_chunks(n, screen)
+        if n < DENSE_QUERY_MIN_ROWS:
+            screen(0, 0, n)
+        else:
+            run_dense_chunks(n, screen)
     checks = intent.checks + _native.predict(*inputs)
     seed, recovery_checks = _recover(
         intent,

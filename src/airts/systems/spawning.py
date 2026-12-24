@@ -63,5 +63,21 @@ def _exit_cells(occupied: frozenset[Cell]) -> tuple[Cell, ...]:
 
 
 def find_spawn_point(simulation: Simulation, source: Entity, kind: EntityKind) -> Point | None:
-    cell, _ = _check_exits(simulation, factory_exit_cells(source), kind, first_only=True)
-    return Point(cell[0] + 0.5, cell[1] + 0.5) if cell is not None else None
+    # One unchanged body per open exit still proves a failed placement.
+    # Check exact positions: a move within a single grid cell may open space.
+    # Static changes invalidate the whole proof with the navigation snapshot.
+    cache = simulation._blocked_exits
+    previous = cache.get(source.entity_id)
+    if previous is not None and previous[0] is kind:
+        for key, blocker_kind, position in previous[1]:
+            unit = simulation.entities.get(key)
+            if unit is None or unit.kind is not blocker_kind or unit.position != position:
+                break
+        else:
+            return None
+    cell, bodies = _check_exits(simulation, factory_exit_cells(source), kind, first_only=True)
+    if cell is None:
+        cache[source.entity_id] = kind, tuple((e.entity_id, e.kind, e.position) for e in bodies)
+        return None
+    cache.pop(source.entity_id, None)
+    return Point(cell[0] + 0.5, cell[1] + 0.5)

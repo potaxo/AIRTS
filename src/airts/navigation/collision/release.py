@@ -250,7 +250,7 @@ def _release_contacts(
                 continue
             checks += 1
             if cached:
-                length = cache.geometry[key, index, 3]
+                length = cache.geometry[key, index, 2]
             else:
                 _, _, length = _pair_normal(key, other, positions, identity_directions)
             clearance = radii[key] + radii[other] - length

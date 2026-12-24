@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from itertools import chain
 from math import ceil, floor, inf
-from typing import NamedTuple
 
 import numpy as np
 
@@ -83,12 +82,30 @@ class RouteAllowance:
         return True
 
 
-class _RepairScratch(NamedTuple):
+@dataclass(slots=True, eq=False)
+class _RepairScratch:
     costs: FloatArray
     ranks: FloatArray
     positions: IntArray
     heap: IntArray
     following: IntArray
+    goal: int = -1
+    mask: BoolArray | None = None
+    size: int = 0
+    settled: int = 0
+
+    def begin(self, goal: int, mask: BoolArray) -> bool:
+        if self.goal == goal and self.mask is mask:
+            return False
+        # The open prefix and settled suffix cover exactly the touched cells.
+        for cells in (self.heap[: self.size], self.heap[len(self.heap) - self.settled :]):
+            self.positions[cells] = -1
+            self.costs[cells] = inf
+        self.goal, self.mask = goal, mask
+        self.size, self.settled = 1, 0
+        self.costs[goal], self.positions[goal] = 0.0, 0
+        self.heap[0], self.following[goal] = goal, -1
+        return True
 
     @classmethod
     def allocate(cls, size: int) -> _RepairScratch:
@@ -155,10 +172,17 @@ class RoutingService:
             self.obstacle_mask(frozenset()),
             np.zeros((0, 2)),
         )
-        _branch_index(
-            self._cost_grid, self.obstacle_mask(frozenset()), np.zeros((0, 2)), 0.5, 0.5, inf
+        _group_branch(
+            self._cost_grid,
+            self.obstacle_mask(frozenset()),
+            np.full(1, -1, dtype=np.int64),
+            0,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            inf,
         )
-        _route_coordinates(np.zeros(1, dtype=np.int64), game_map.width, 0.5, 0.5, True)
         self._fields: OrderedDict[tuple[tuple[int, ...], frozenset[Cell]], _SearchField] = (
             OrderedDict()
         )
@@ -176,6 +200,8 @@ class RoutingService:
 
     def clear(self) -> None:
         self._prepared_goals = None
+        for scratch in self._repair_scratch:
+            scratch.mask = None
         self._fields.clear()
         self._obstacle_masks.clear()
         self._connected_regions.clear()
@@ -200,6 +226,13 @@ class RoutingService:
             and all(field.positions[index] == -1 for index in affected)
         ]
         previous_mask = self._obstacle_masks.get(previous)
+        repairs = [
+            row
+            for row in self._repair_scratch
+            if previous_mask is not None
+            and row.mask is previous_mask
+            and all(row.positions[index] == -1 for index in affected)
+        ]
         self.clear()
         self._fields.update(retained)
         if previous_mask is not None:
@@ -209,6 +242,8 @@ class RoutingService:
                 if self.game_map.contains_cell((x, y)):
                     mask[y, x] = self._terrain_mask[y, x] or (x, y) in current
             self._obstacle_masks[current] = mask
+            for row in repairs:
+                row.mask = mask
 
     def arrival_goals(
         self,
@@ -388,57 +423,36 @@ class RoutingService:
         direct = self.segment_path(start, target, blocked)
         if direct is not None:
             return direct
+        if compact_approach and target == anchor:
+            return self.shared_path_to_any(start, (anchor,), blocked, allowance=allowance)[1]
         try:
-            goal, indices, prefixes, cost = self._shared_path_data(
-                start, (anchor,), blocked, allowance
-            )
+            index, field, _ = self._settle(start, (anchor,), blocked, allowance)
         except PathfindingError:
             # A building can cut off a queued march's anchor while its station is
             # still accessible. The individual's destination remains authoritative.
-            if not compact_approach or target == anchor:
+            if not compact_approach:
                 raise
             return self.shared_path_to_any(start, (target,), blocked, allowance=allowance)[1]
-        if compact_approach and target == anchor:
-            return self._materialize_path(start, goal, indices, prefixes, cost)
-        coordinates = _route_coordinates(
-            indices, self.game_map.width, float(goal.x), float(goal.y), start != goal
-        )
-        branch_index = _branch_index(
-            self._cost_grid,
-            self.obstacle_mask(blocked),
-            coordinates,
-            float(target.x),
-            float(target.y),
-            maximum_distance,
-        )
-        if branch_index < 0:
-            goal, indices, prefixes, cost = self._shared_path_data(
-                start, (target,), blocked, allowance
+        if start != anchor:
+            indices, centers, reached, cost = _group_branch(
+                self._cost_grid,
+                self.obstacle_mask(blocked),
+                field.following,
+                index,
+                anchor.x,
+                anchor.y,
+                target.x,
+                target.y,
+                maximum_distance,
             )
-            return self._materialize_path(start, goal, indices, prefixes, cost)
-        last = min(branch_index + 1, len(indices) - 1)
-        branch_cells, cost = _segment_path(
-            self._cost_grid,
-            self.obstacle_mask(blocked),
-            float(coordinates[branch_index, 0]),
-            float(coordinates[branch_index, 1]),
-            float(target.x),
-            float(target.y),
-            inf,
-            float(prefixes[last, 0]),
-            float(prefixes[last, 1]),
-            0.0,
-        )
-        assert len(branch_cells), "certified group branch must remain passable"
-        retained = np.concatenate((indices[: last + 1], branch_cells[1:]))
-        center_count = min(branch_index + 1, max(0, len(indices) - 2))
-        cells, waypoints = _native.path_nodes(
-            retained, self.game_map.width, self._cells, self._centers, center_count
-        )
-        if branch_index >= len(indices) - 2:
-            waypoints += (goal,)
-        waypoints += (target,)
-        return PathResult(cells, waypoints, cost)
+            if len(indices):
+                cells, waypoints = _native.path_nodes(
+                    indices, self.game_map.width, self._cells, self._centers, centers
+                )
+                return PathResult(
+                    cells, waypoints + ((anchor, target) if reached else (target,)), cost
+                )
+        return self.shared_path_to_any(start, (target,), blocked, allowance=allowance)[1]
 
     def visible_waypoint_rows(
         self, queries: FloatArray, points: FloatArray, blocked: frozenset[Cell]
@@ -540,8 +554,12 @@ class RoutingService:
         *,
         allowance: RouteAllowance | None = None,
     ) -> tuple[Point, PathResult]:
-        goal, indices, prefixes, cost = self._shared_path_data(start, goals, blocked, allowance)
-        return goal, self._materialize_path(start, goal, indices, prefixes, cost)
+        index, field, points = self._settle(start, goals, blocked, allowance)
+        indices, prefixes = _extract_path(self._cost_grid, field.following, index)
+        goal = points[int(indices[-1])]
+        return goal, self._materialize_path(
+            start, goal, indices, prefixes, float(field.costs[index])
+        )
 
     def recovery_path(self, start: Point, goal: Point, blocked: frozenset[Cell]) -> PathResult:
         """Return one repair route with the same diagnostics as a batch."""
@@ -573,7 +591,7 @@ class RoutingService:
         terrain, step = self._cost_grid, self._heuristic_step
         # Start long searches first. A nearby follower may already be settled.
         jobs = []
-        for (goal_cell, mask), slots in cold.items():
+        for (goal_cell, buildings), slots in cold.items():
 
             def distance(slot: int, end: int = goal_cell) -> int:
                 point = requests[slot][0]
@@ -581,49 +599,72 @@ class RoutingService:
 
             slots.sort(key=distance, reverse=True)
             starts = tuple(int(requests[i][0].y) * width + int(requests[i][0].x) for i in slots)
-            jobs.append((distance(slots[0]), goal_cell, self.obstacle_mask(mask), starts, slots))
+            jobs.append(
+                (distance(slots[0]), goal_cell, self.obstacle_mask(buildings), starts, slots)
+            )
         jobs.sort(key=lambda job: job[0], reverse=True)
-        pending = deque(jobs)
         lanes = min(NUMERIC_QUERY_CHUNKS, len(jobs)) if terrain.size >= 4096 else 1
-        while len(self._repair_scratch) < lanes:
-            self._repair_scratch.append(_RepairScratch.allocate(terrain.size))
+        pool = self._repair_scratch
+        while len(pool) < lanes:
+            pool.append(_RepairScratch.allocate(terrain.size))
+        # Reserve matching searches before assigning cold jobs. Each lane owns
+        # one grid throughout the batch, independent of worker completion order.
+        available = pool.copy()
+        jobs.sort(
+            key=lambda job: not any(row.goal == job[1] and row.mask is job[2] for row in available)
+        )
+        owners = []
+        for _, end, mask, _, _ in jobs[:lanes]:
+            row = next((r for r in available if r.goal == end and r.mask is mask), available[0])
+            available.remove(row)
+            owners.append(row)
+        self._repair_scratch = available + owners
         paths: dict[int, tuple[IntArray, FloatArray, float]] = {}
+        builds = [0] * lanes
 
         def search(part: int, _begin: int, _stop: int) -> int:
-            costs, ranks, positions, heap, following = self._repair_scratch[part]
+            row = owners[part]
             total = 0
-            while True:
-                try:
-                    _, end, mask, starts, slots = pending.popleft()
-                except IndexError:
-                    return total
-                costs[end], positions[end], heap[0], following[end] = 0.0, 0, end, -1
-                expanded, prices = _native.expand_field(
-                    terrain, mask, costs, following, heap, positions, 1, starts, step, ranks
+            for _, end, mask, starts, slots in jobs[part::lanes]:
+                builds[part] += row.begin(end, mask)
+                row.size, expanded, prices = _native.expand_field(
+                    terrain,
+                    mask,
+                    row.costs,
+                    row.following,
+                    row.heap,
+                    row.positions,
+                    row.size,
+                    starts,
+                    step,
+                    row.ranks,
+                    row.settled,
                 )
+                row.settled += expanded
                 total += expanded
                 for slot, origin, price in zip(slots, starts, prices, strict=True):
                     if price == inf:
                         raise RuntimeError("connected route has no path")
-                    indices, prefixes = _extract_path(terrain, following, origin)
+                    indices, prefixes = _extract_path(terrain, row.following, origin)
                     paths[slot] = indices, prefixes, price
+            return total
 
         self.expanded_cell_count += (
             sum(run_numeric_chunks(lanes, search, chunks=lanes)) if lanes > 1 else search(0, 0, 1)
         )
-        self.field_build_count += len(jobs)
+        self.field_build_count += sum(builds)
         for slot, (start, goal, _) in enumerate(requests):
             if slot in paths:
                 results[slot] = self._materialize_path(start, goal, *paths[slot])
         return [results[i] for i in range(len(requests))]
 
-    def _shared_path_data(
+    def _settle(
         self,
         start: Point,
         goals: tuple[Point, ...],
         blocked: frozenset[Cell],
         allowance: RouteAllowance | None = None,
-    ) -> tuple[Point, IntArray, FloatArray, float]:
+    ) -> tuple[int, _SearchField, dict[int, Point]]:
         game_map = self.game_map
         if not game_map.is_passable(start):
             raise PathfindingError("START_NOT_PASSABLE")
@@ -694,9 +735,7 @@ class RoutingService:
         cost = float(costs[index])
         if cost == inf:
             raise PathfindingError("NO_PATH")
-        indices, prefix_costs = _extract_path(self._cost_grid, following, index)
-        goal = points[int(indices[-1])]
-        return goal, indices, prefix_costs, cost
+        return index, field, points
 
     def _materialize_path(
         self,
@@ -791,21 +830,6 @@ def _label_regions(blocked: BoolArray) -> IntArray:
             if regions[y, x] >= 0:
                 regions[y, x] = parents[regions[y, x]]
     return regions
-
-
-@compile_numeric
-def _route_coordinates(
-    indices: IntArray, width: int, goal_x: float, goal_y: float, has_goal: bool
-) -> FloatArray:
-    count = max(1, len(indices) - 1) if has_goal else 0
-    coordinates = np.empty((count, 2), dtype=np.float64)
-    for offset in range(count - 1):
-        cell = indices[offset + 1]
-        coordinates[offset, 0] = cell % width + 0.5
-        coordinates[offset, 1] = cell // width + 0.5
-    if count:
-        coordinates[-1, 0], coordinates[-1, 1] = goal_x, goal_y
-    return coordinates
 
 
 @compile_numeric
@@ -1065,21 +1089,50 @@ def _gathering_candidates(
 
 
 @compile_numeric
-def _branch_index(
+def _group_branch(
     costs: FloatArray,
     blocked: BoolArray,
-    points: FloatArray,
+    following: IntArray,
+    start: int,
+    gx: float,
+    gy: float,
     bx: float,
     by: float,
     maximum_distance: float,
-) -> int:
-    for index in range(len(points)):
-        ax, ay = points[index]
-        if (ax - bx) ** 2 + (ay - by) ** 2 > maximum_distance**2:
-            continue
-        if _clear_segment(costs, blocked, ax, ay, bx, by, inf):
-            return index
-    return -1
+) -> tuple[IntArray, int, bool, float]:
+    """Walk the shared field only as far as this member's visible exit.
+
+    Keep the compensated sum in registers. Copy the retained prefix directly
+    into the final route, without building the discarded suffix or its points.
+    """
+    width = costs.shape[1]
+    index = start
+    steps = 0
+    high = low = 0.0
+    while True:
+        if following[index] != -1:
+            index = following[index]
+            steps += 1
+            value = costs[index // width, index % width]
+            total = high + value
+            low += (high - total) + value if abs(high) >= abs(value) else (value - total) + high
+            high = total
+        reached = following[index] == -1
+        ax = gx if reached else index % width + 0.5
+        ay = gy if reached else index // width + 0.5
+        if (ax - bx) ** 2 + (ay - by) ** 2 <= maximum_distance**2 and _clear_segment(
+            costs, blocked, ax, ay, bx, by, inf
+        ):
+            tail, price = _segment_path(costs, blocked, ax, ay, bx, by, inf, high, low, 0.0)
+            assert len(tail), "certified group branch must remain passable"
+            retained = np.empty(steps + len(tail), dtype=np.int64)
+            for i in range(steps):
+                retained[i] = start
+                start = following[start]
+            retained[steps:] = tail
+            return retained, max(0, steps - int(reached)), reached, price
+        if reached:
+            return np.empty(0, dtype=np.int64), 0, False, 0.0
 
 
 @compile_parallel_numeric

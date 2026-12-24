@@ -28,7 +28,14 @@ from airts.navigation.pathfinding import (
 )
 from airts.systems import formations
 from airts.systems.assignment_state import state_for_assignment
-from airts.world._numeric import BoolArray, FloatArray, IntArray, compile_numeric, point_coordinates
+from airts.world._numeric import (
+    DENSE_QUERY_MIN_ROWS,
+    BoolArray,
+    FloatArray,
+    IntArray,
+    compile_numeric,
+    point_coordinates,
+)
 from airts.world.entities import Entity, OrderKind, UnitState
 from airts.world.map import Cell
 from airts.world.units.catalog import EntityKind
@@ -393,14 +400,17 @@ def _patrol_lane_entry_pending(simulation: Simulation, entity: Entity) -> bool:
     )
     dx, dy = anchor.x - previous.x, anchor.y - previous.y
 
-    def on_travel_side(point: Point) -> bool:
-        return dx * (point.y - anchor.y) - dy * (point.x - anchor.x) >= 0
+    def lateral(point: Point) -> float:
+        return dx * (point.y - anchor.y) - dy * (point.x - anchor.x)
 
-    return (
-        on_travel_side(entity.path[0])
-        and on_travel_side(entity.path[-1])
-        and not on_travel_side(entity.position)
-    )
+    # A shortcut at the center line cuts through the oncoming queue. Keep
+    # the turn until most of the crossing is complete. The common scale
+    # factor (leg length) cancels in this comparison.
+    end = lateral(entity.path[-1])
+    if end < 0:
+        return False
+    gate = 0.75 * end if parameters.uses_lanes(len(job.entity_ids)) else 0.0
+    return lateral(entity.path[0]) >= gate > lateral(entity.position)
 
 
 HOLD_TOLERANCE = 0.04
@@ -683,7 +693,11 @@ def move_entities(simulation: Simulation, ordered: list[Entity]) -> None:
     recovery_status = integers["status"]
     recovery_status.fill(0)
     obstacle_mask = simulation._routes.obstacle_mask(obstacles)
-    neighbor_rows = workspace.contact_neighbors.prepare(positions, radii, speeds, obstacle_mask)
+    # With mostly settled defenders the serial full-envelope screen costs
+    # more than on-demand queries. Large batches can still share that work.
+    neighbor_rows = None
+    if count >= DENSE_QUERY_MIN_ROWS or 2 * np.count_nonzero(moving) >= count:
+        neighbor_rows = workspace.contact_neighbors.prepare(positions, radii, speeds, obstacle_mask)
     updated, pressure, checks = advance_positions(
         positions,
         target_data,
@@ -964,7 +978,7 @@ def _patrol_lane(
         normal = area.approach.normal
         dx, dy = normal.y, -normal.x
         offset = abs((start.x - anchor.x) * normal.x + (start.y - anchor.y) * normal.y)
-        lane = min(limit, max(0.85, limit * 0.52, offset))
+        lane = min(limit, max(0.85, limit * 0.36, offset))
         end = Point(anchor.x + (dx + normal.x) * lane, anchor.y + (dy + normal.y) * lane)
         return end, HalfPlane(end, normal)
     opposite = parameters.waypoints[index - 2]

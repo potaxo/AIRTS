@@ -103,6 +103,7 @@ PyObject* defense_rows(PyObject* args) {
                           &PyDict_Type, &stations, &defending, &response, &tolerance))
         return nullptr;
     auto ready = own(PyList_New(0)), hit = own(PyList_New(0)), pending = own(PySet_New(nullptr));
+    double left = 0, top = 0, right = 0, bottom = 0;
     Attr position("position"), enemy("last_attacker_id"), pursuit("pursue_target");
     Attr path("path"), arrived("defend_arrived"), state("state");
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(ids); ++i) {
@@ -115,13 +116,25 @@ PyObject* defense_rows(PyObject* args) {
         auto point = position(unit.get()), goal = own(PyObject_GetItem(stations, key.get()));
         const auto& p = as_point(point.get());
         const auto& station = as_point(goal.get());
-        if (within(p, station, response)) checked(PyList_Append(ready.get(), key.get()));
+        if (within(p, station, response)) {
+            if (!PyList_GET_SIZE(ready.get())) {
+                left = right = station.x;
+                top = bottom = station.y;
+            } else {
+                left = std::min(left, station.x);
+                top = std::min(top, station.y);
+                right = std::max(right, station.x);
+                bottom = std::max(bottom, station.y);
+            }
+            checked(PyList_Append(ready.get(), key.get()));
+        }
         if (!enemy.is(unit.get(), Py_None)) checked(PyList_Append(hit.get(), key.get()));
         if (pursuit.is(unit.get(), Py_True) ||
             (!path.nonempty(unit.get()) && (!arrived.is(unit.get(), Py_True) ||
              !state.is(unit.get(), defending) || !within(p, station, tolerance))))
             checked(PySet_Add(pending.get(), key.get()));
     }
-    return PyTuple_Pack(3, ready.get(), hit.get(), pending.get());
+    return Py_BuildValue("OOO(dddd)", ready.get(), hit.get(), pending.get(),
+                         left, top, right, bottom);
 }
 }  // namespace airts

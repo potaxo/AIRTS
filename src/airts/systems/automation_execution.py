@@ -678,7 +678,7 @@ def drive_defend(
         if parameters.gathering_point
         else simulation.AUTOMATION_ROUTE_BUDGET
     )
-    responding, hits, pending = _native.defense_rows(
+    responding, hits, pending, bounds = _native.defense_rows(
         simulation.entities,
         simulation.assignments,
         automation.entity_ids,
@@ -694,13 +694,11 @@ def drive_defend(
         # query disks. Wide fronts share the full index for this automation pass.
         owner = automation.owner_id
         radius = simulation.DEFEND_RESPONSE_RADIUS
-        stations = [parameters.stations[key] for key in responding]
         enemy_index = queries.enemy_indexes.get(owner)
         if owner not in queries.enemy_indexes:
-            left = floor(min(p.x for p in stations) - radius)
-            right = floor(max(p.x for p in stations) + radius) + 1
-            top = floor(min(p.y for p in stations) - radius)
-            bottom = floor(max(p.y for p in stations) + radius) + 1
+            x0, y0, x1, y1 = bounds
+            left, top = floor(x0 - radius), floor(y0 - radius)
+            right, bottom = floor(x1 + radius) + 1, floor(y1 + radius) + 1
             local = (right - left) * (bottom - top) < len(simulation.entities)
             candidates = (
                 simulation.occupancy.occupants_in(left, top, right, bottom)
@@ -719,7 +717,9 @@ def drive_defend(
             enemy_ids.update(
                 zip(
                     responding,
-                    enemy_index.nearest_many(tuple((p, radius) for p in stations)),
+                    enemy_index.nearest_many(
+                        tuple((parameters.stations[key], radius) for key in responding)
+                    ),
                     strict=True,
                 )
             )
@@ -753,6 +753,8 @@ def drive_defend(
                     enemy_ids[key] = None
     # Dispatch front ranks first so early arrivals do not seal off deeper stations.
     pending.update(key for key, enemy in enemy_ids.items() if enemy is not None)
+    if not pending:
+        return
     station_distances = {
         key: simulation.entities[key].position.distance_to(parameters.stations[key])
         for key in pending

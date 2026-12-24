@@ -98,6 +98,7 @@ from airts.systems import skirmish as skirmish_system
 from airts.systems import upgrades as upgrade_system
 from airts.systems.assignment_state import state_for_assignment
 from airts.systems.repair_positions import service_route
+from airts.systems.spawning import factory_exit_cells
 from airts.world._numeric import BoolArray
 from airts.world.entities import (
     Entity,
@@ -238,6 +239,10 @@ class Simulation:
         self._contact_blocked_component_count = 0
         self._movement_replan_count = 0
         self._building_cells_cache: frozenset[Cell] | None = None
+        self._blocked_exits: dict[
+            str, tuple[EntityKind, tuple[tuple[str, EntityKind, Point], ...]]
+        ] = {}
+        self._service_areas: dict[str, tuple[Point, ...]] = {}
         self._routes = RoutingService(
             game_map,
             automation_budget=self.TOTAL_AUTOMATION_ROUTE_BUDGET,
@@ -879,6 +884,8 @@ class Simulation:
         else:
             self._building_cells_cache = None
             self._routes.clear()
+        self._blocked_exits.clear()
+        self._service_areas.clear()
         self._gathering_slot_cache.clear()
         self._gathering_reachable_cache.clear()
 
@@ -1117,13 +1124,9 @@ class Simulation:
         return building_id, point, path
 
     def _interaction_points(self, building: Entity) -> tuple[Point, ...]:
-        occupied = building.occupied_cells
-        cells: set[Cell] = set()
-        for x, y in occupied:
-            cells.update({(x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)})
         return tuple(
             Point(x + 0.5, y + 0.5)
-            for x, y in sorted(cells.difference(occupied), key=lambda item: (item[1], item[0]))
+            for x, y in factory_exit_cells(building)
             if self.game_map.is_cell_passable((x, y))
         )
 

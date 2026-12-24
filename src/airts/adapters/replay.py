@@ -10,8 +10,8 @@ from airts.contracts.commands import Command, command_from_dict, command_to_dict
 from airts.simulation import Simulation
 from airts.world.map import GameMap, MapValidationError, load_map_data
 
-REPLAY_SCHEMA = "airts-replay-v50"
-MATCH_REPLAY_SCHEMA = "airts-match-replay-v57"
+REPLAY_SCHEMA = "airts-replay-v51"
+MATCH_REPLAY_SCHEMA = "airts-match-replay-v58"
 
 
 class ReplayError(ValueError):

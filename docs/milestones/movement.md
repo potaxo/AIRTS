@@ -50,9 +50,11 @@ cycle in authored order. Accept reachable body-clear approaches inside arrival a
 blocked waypoints. Congestion skips require a stall, nearby contact or bodies, static clearance
 and a diagnostic. Replan static obstructions.
 
-At 16 members and above, two-endpoint shuttles use parallel return lanes and large rectangular
-loops enter along the facing edge in travel order. This includes point patrols with all four
-corners in bounds and reinforcements joining those loops. Carry lateral spacing into the next
+At 16 members and above, two-endpoint shuttles use parallel return lanes. Keep the crossing
+waypoint on a clear U-turn until the unit has reached three quarters of the return lane's
+lateral offset from the center line. This keeps shortcuts out of oncoming traffic.
+Large rectangular loops enter along the facing edge in travel order. This includes point patrols
+with all four corners in bounds and reinforcements joining those loops. Carry lateral spacing into the next
 turn, allowing wider paths around very small targets within the group's arrival disks. Turn near
 the assigned approach or across the corresponding corner diagonal inside the disk. Overlapping
 arrival disks alone cannot advance the cursor. A stalled lane with an assigned destination can

@@ -11,6 +11,7 @@ from airts.contracts.automations import AutomationKind, RepairParameters, Repair
 from airts.contracts.spatial import Point
 from airts.navigation.collision.geometry import collision_radius
 from airts.navigation.pathfinding import PathfindingError, PathResult
+from airts.systems.spawning import factory_exit_cells
 from airts.world.entities import Entity
 from airts.world.units.catalog import EntityKind
 
@@ -26,9 +27,8 @@ def in_service_range(simulation: Simulation, entity: Entity, building: Entity) -
             entity.position.distance_to(building.selection_position)
             <= building.profile.repair_range
         )
-    return simulation.game_map.cell_for(entity.position) in {
-        simulation.game_map.cell_for(point) for point in simulation._interaction_points(building)
-    }
+    cell = simulation.game_map.cell_for(entity.position)
+    return cell in factory_exit_cells(building) and simulation.game_map.is_cell_passable(cell)
 
 
 def repair_position_clear(simulation: Simulation, entity: Entity, point: Point) -> bool:
@@ -63,7 +63,15 @@ def _hub_slots(center: Point, radius: float) -> tuple[tuple[int, int, Point], ..
 
 
 def service_area(simulation: Simulation, building: Entity) -> tuple[Point, ...]:
-    """Static goals preserve the shared routing field across an entire repair group."""
+    """Share static goals until a building changes. Never cache mobile occupancy."""
+    cached = simulation._service_areas.get(building.entity_id)
+    if cached is None:
+        cached = _service_area(simulation, building)
+        simulation._service_areas[building.entity_id] = cached
+    return cached
+
+
+def _service_area(simulation: Simulation, building: Entity) -> tuple[Point, ...]:
     blocked = simulation._building_cells()
     if building.kind is EntityKind.REPAIR_HUB:
         mask = simulation._routes.obstacle_mask(blocked)
@@ -97,7 +105,6 @@ def select_repair_destinations(
     for building in simulation.entities.values():
         if building.is_complete and building.kind in priorities:
             sources.setdefault(building.owner_id, []).append(building)
-    areas: dict[str, tuple[Point, ...]] = {}
     blocked = simulation._building_cells()
     result: dict[str, str] = {}
     for key in entity_ids:
@@ -111,10 +118,8 @@ def select_repair_destinations(
             ),
         )
         for building in ranked:
-            if building.entity_id not in areas:
-                areas[building.entity_id] = service_area(simulation, building)
             if simulation._routes.can_reach_any(
-                entity.position, areas[building.entity_id], blocked
+                entity.position, service_area(simulation, building), blocked
             ):
                 result[key] = building.entity_id
                 break

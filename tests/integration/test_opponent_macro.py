@@ -178,6 +178,38 @@ def test_bridge_support_follows_a_changed_home_with_unchanged_assets() -> None:
     assert south in gaps(south)
 
 
+def test_expansion_sites_share_reservations_but_keep_distinct_builder_access() -> None:
+    simulation = developed_base()
+    home = Point(154, 120)
+    decision = opponent_ai._Decision(
+        simulation,
+        "ai",
+        simulation.opponents["ai"],
+        opponent_ai._DecisionWorld(simulation),
+        home,
+        home,
+    )
+    # Both are clear resource sites. Only the eastern site has a reachable
+    # approach on the builders' side of the impassable rock wall.
+    for center, reachable in ((Point(28, 80), False), (Point(86, 40), True)):
+        selected = opponent_ai._construction_site(
+            decision,
+            EntityKind.RESOURCE_GENERATOR,
+            center,
+            list(decision.builders),
+            exact_resource_site=True,
+        )
+        assert (selected is not None) == reachable
+        if selected is not None:
+            builder, target = selected
+            assert target == center
+            assert simulation.execute(
+                CreateConstructionCommand(
+                    builder.entity_id, EntityKind.RESOURCE_GENERATOR, target, owner_id="ai"
+                )
+            ).accepted
+
+
 def test_decision_queries_refresh_after_construction_override_and_production() -> None:
     simulation = developed_base()
     home = Point(154, 120)
@@ -194,9 +226,7 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     before = opponent_ai._production_forecast(decision).capacity
     cash = opponent_ai._available_cash(decision)
     builders = list(decision.builders)
-    site = opponent_ai._construction_site(
-        decision, EntityKind.TURRET, Point(148, 140), builders, pending
-    )
+    site = opponent_ai._construction_site(decision, EntityKind.TURRET, Point(148, 140), builders)
     assert site is not None
     builder, point = site
     result = decision.submit(
@@ -208,9 +238,7 @@ def test_decision_queries_refresh_after_construction_override_and_production() -
     assert (
         opponent_ai._available_cash(decision) == cash - EntityKind.TURRET.profile.construction_cost
     )
-    other = opponent_ai._construction_site(
-        decision, EntityKind.TURRET, Point(148, 140), builders, pending
-    )
+    other = opponent_ai._construction_site(decision, EntityKind.TURRET, Point(148, 140), builders)
     assert other is None or other[1] != point
     result = decision.submit(MoveCommand((builder.entity_id,), Point(140.5, 145.5), "ai"))
     assert result is not None and result.accepted

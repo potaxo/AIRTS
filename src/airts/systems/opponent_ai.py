@@ -313,16 +313,14 @@ class _Decision:
     income_assets: tuple[Entity, ...] = field(init=False)
     support_assets: tuple[Entity, ...] = field(init=False)
     reclaimers: tuple[Entity, ...] = field(init=False)
-    _enemy_producers: tuple[Entity, ...] | None = None
+    _enemy_producers: SpatialIndex | None = None
     pending_builds: list[ConstructionParameters] | None = None
     pending_cost: int = 0
     claimed_sites: set[Point] = field(default_factory=set)
     occupied_sites: set[Point] | None = None
     coverage_gaps: dict[EntityKind, list[Point]] = field(default_factory=dict)
-    reserved_cells: dict[tuple[tuple[EntityKind, Point], ...], frozenset[Cell]] = field(
-        default_factory=dict
-    )
-    placement_masks: dict[frozenset[Cell], BoolArray] = field(default_factory=dict)
+    placement_mask: BoolArray | None = None
+    placement_obstacles: frozenset[Cell] | None = None
     expansion_layout: tuple[dict[tuple[int, int], int], FloatArray] | None = None
 
     def __post_init__(self) -> None:
@@ -367,12 +365,15 @@ class _Decision:
         return self.world.enemies(self.owner_id)
 
     @property
-    def enemy_producers(self) -> tuple[Entity, ...]:
+    def enemy_producers(self) -> SpatialIndex:
         if self._enemy_producers is None:
-            self._enemy_producers = tuple(
-                unit
-                for kind in (EntityKind.FACTORY, EntityKind.COMMAND_CENTER)
-                for unit in self.world.hostile_kind(self.owner_id, kind)
+            self._enemy_producers = SpatialIndex(
+                {
+                    unit.entity_id: unit.selection_position
+                    for kind in (EntityKind.FACTORY, EntityKind.COMMAND_CENTER)
+                    for unit in self.world.hostile_kind(self.owner_id, kind)
+                },
+                bucket_size=24.0,
             )
         return self._enemy_producers
 
@@ -417,8 +418,8 @@ class _Decision:
         self.pending_builds = None
         self.coverage_gaps.clear()
         self.claimed_sites.clear()
-        self.reserved_cells.clear()
-        self.placement_masks.clear()
+        self.placement_mask = None
+        self.placement_obstacles = None
         self.expansion_layout = None
         if isinstance(command, CreateConstructionCommand):
             self._production_lanes = None
@@ -2650,7 +2651,6 @@ def _plan_surplus_growth(
                     kind,
                     _defense_point(decision, center) if kind is EntityKind.TURRET else center,
                     builders,
-                    pending,
                     candidate_limit=MAX_PLACEMENT_CANDIDATES // MAX_EXPANSION_REGIONS,
                     exact_resource_site=simulation.game_map.resource_sites is not None,
                 )
@@ -2782,7 +2782,7 @@ def _plan_growth(decision: _Decision, *, threatened: bool, order_limit: int = MA
             or bool(kind.profile.income_per_second)
             and not income
         )
-        site = _construction_site(decision, kind, center, builders, pending)
+        site = _construction_site(decision, kind, center, builders)
         if site is None:
             continue
         builder, point = site
@@ -2831,21 +2831,17 @@ def _construction_site(
     kind: EntityKind,
     center: Point,
     builders: list[Entity],
-    pending: list[ConstructionParameters],
     *,
     candidate_limit: int = MAX_PLACEMENT_CANDIDATES,
     exact_resource_site: bool = False,
 ) -> tuple[Entity, Point] | None:
+    remaining = MAX_PLACEMENT_CANDIDATES - decision.placement_checks.get(kind, 0)
+    limit = min(candidate_limit, remaining)
+    if limit <= 0 or not builders:
+        return None
     simulation = decision.simulation
-    _pending_construction(decision)
+    pending = _pending_construction(decision)
     claimed = decision.claimed_sites
-    reservation_key = tuple((job.building_kind, job.position) for job in pending)
-    reserved = decision.reserved_cells.get(reservation_key)
-    if reserved is None:
-        reserved = frozenset().union(
-            *(footprint_cells(kind, point) for kind, point in reservation_key)
-        )
-        decision.reserved_cells[reservation_key] = reserved
     terrain = simulation._opponent_placement_terrain
     resource_cells = terrain.resource_cells
     extractor = kind is EntityKind.RESOURCE_GENERATOR
@@ -2854,29 +2850,30 @@ def _construction_site(
         coordinates = point_coordinates([center] if exact_resource_site else list(sites or ()))
     else:
         coordinates = _PLACEMENT_OFFSETS[1 if extractor else 2] + (int(center.x), int(center.y))
-    blocked_mask = decision.placement_masks.get(reserved)
-    if blocked_mask is None:
-        # Own the union. The routing mask is shared and must remain read-only.
-        blocked_mask = (
+    if decision.placement_mask is None:
+        # Patch the shared terrain mask on a private copy. Most windows
+        # fail before a builder needs connectivity for the reservations.
+        mask = (
             simulation._routes.obstacle_mask(simulation._building_cells())
             | decision.production_lanes
         )
-        for x, y in reserved:
-            if simulation.game_map.contains_cell((x, y)):
-                blocked_mask[y, x] = True
-        decision.placement_masks[reserved] = blocked_mask
+        for job in pending:
+            for x, y in footprint_cells(job.building_kind, job.position):
+                if simulation.game_map.contains_cell((x, y)):
+                    mask[y, x] = True
+        decision.placement_mask = mask
     width, height = kind.profile.footprint
     valid = _valid_placement_origins(
         coordinates,
         terrain.resource if extractor and sites is not None else terrain.ordinary,
-        blocked_mask,
+        decision.placement_mask,
         width,
         height,
     )
     if not valid.any():
         return None
     candidates = [Point(x, y) for x, y in coordinates[valid].tolist()]
-    if extractor:
+    if extractor and len(candidates) > 1:
         anchors = [unit.selection_position for unit in decision.buildings if unit.is_complete]
         distances = _minimum_distances(
             point_coordinates(candidates), point_coordinates(anchors), 0.0
@@ -2896,8 +2893,7 @@ def _construction_site(
         ]
     else:
         candidates.sort(key=lambda point: (point.distance_to(center), point.x, point.y))
-    remaining = MAX_PLACEMENT_CANDIDATES - decision.placement_checks.get(kind, 0)
-    for point in candidates[: min(candidate_limit, remaining)]:
+    for point in candidates[:limit]:
         decision.placement_checks[kind] = decision.placement_checks.get(kind, 0) + 1
         cells = footprint_cells(kind, point)
         if (
@@ -2909,24 +2905,33 @@ def _construction_site(
             )
             or kind is not EntityKind.RESOURCE_GENERATOR
             and resource_cells & cells
-            or decision.threats(point, 12)
+            or decision.sensors.index.nearest(point, 12) is not None
         ):
             continue
-        if any(
-            enemy.selection_position.distance_to(point) < 24 for enemy in decision.enemy_producers
+        producer = decision.enemy_producers.nearest(point, 24)
+        if (
+            producer is not None
+            and simulation.entities[producer].selection_position.distance_to(point) < 24
         ):
             continue
-        blocked = simulation._building_cells() | reserved | cells
-        width, height = kind.profile.footprint
+        # An outside builder must cross the approach ring before entering
+        # the footprint. All candidates can share the pre-placement labels.
+        if decision.placement_obstacles is None:
+            decision.placement_obstacles = simulation._building_cells().union(
+                *(footprint_cells(job.building_kind, job.position) for job in pending)
+            )
+        blocked = decision.placement_obstacles
         approaches = tuple(
             Point(float(x) + 0.5, float(y) + 0.5)
             for y in range(int(point.y) - 1, int(point.y) + height + 1)
             for x in range(int(point.x) - 1, int(point.x) + width + 1)
-            if (x, y) not in blocked
+            if (x, y) not in cells and (x, y) not in blocked
         )
         for builder in sorted(
             builders, key=lambda unit: (unit.position.distance_to(point), unit.entity_id)
         ):
+            if simulation.game_map.cell_for(builder.position) in cells:
+                continue
             if simulation._routes.can_reach_any(builder.position, approaches, blocked):
                 if (
                     validate_building_placement(simulation, kind, point, owner_id=decision.owner_id)

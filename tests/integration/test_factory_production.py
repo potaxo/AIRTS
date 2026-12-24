@@ -296,6 +296,36 @@ def test_exit_batch_sees_live_occupancy_and_keeps_blocker_order() -> None:
     assert find_spawn_point(simulation, factory, kind) == Point(4.5, 3.5)
 
 
+def test_blocked_exit_rechecks_kind_and_subcell_movement_without_polling_geometry() -> None:
+    world = Simulation(
+        scenario_map(
+            "exit_changes",
+            "Exit changes",
+            (12, 14),
+            [placement("factory", "factory", 7, 8), placement("tank", "heavy_tank", 7.5, 6.7)],
+            terrain={
+                "default": "water",
+                "rectangles": [[7, 8, 4, 4, "grass"], [7, 6, 1, 2, "grass"]],
+            },
+        )
+    )
+    source = world.entities["factory"]
+    kind = EntityKind.HEAVY_TANK
+    assert find_spawn_point(world, source, kind) is None
+    checks = world.collision_pair_check_count
+    assert checks > 0
+    assert find_spawn_point(world, source, kind) is None
+    assert world.collision_pair_check_count == checks
+    assert find_spawn_point(world, source, EntityKind.SCOUT) == Point(7.5, 7.5)
+    assert find_spawn_point(world, source, kind) is None
+    world.entities["tank"].position = Point(7.5, 6.5)
+    assert find_spawn_point(world, source, kind) == Point(7.5, 7.5)
+    world.entities["tank"].position = Point(7.5, 6.7)
+    assert find_spawn_point(world, source, kind) is None
+    assert world.execute(RemoveEntityCommand("tank")).accepted
+    assert find_spawn_point(world, source, kind) == Point(7.5, 7.5)
+
+
 def test_production_waits_when_no_spawn_cell_is_available() -> None:
     game_map = scenario_map(
         "blocked_factory",

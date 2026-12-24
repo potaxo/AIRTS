@@ -57,7 +57,8 @@ PyObject* combat(PyObject* args) {
     const auto n = PyList_Size(bodies);
     Buffer centers(rows, true), query_ranges(radii, true);
     auto ranges = query_ranges.data<double>({n});
-    Buffer owners(groups, true);
+    Buffer owners(groups, true), assistance(supporters, true);
+    auto support_owner = assistance.data<int64_t>({n});
     auto group = owners.data<int64_t>({n});
     bool pending = false;
     Attr orders{"order_queue"}, order_kind{"kind"};
@@ -93,6 +94,7 @@ PyObject* combat(PyObject* args) {
         auto key = id(body);
         checked(PyList_Append(keys, key.get()));
         ranges[i] = -1;
+        support_owner[i] = -1;
         auto owner = owner_id(body);
         auto type = kind(body);
         const auto found = weapons.find(type.get());
@@ -164,7 +166,7 @@ PyObject* combat(PyObject* args) {
             const bool idle = !on_path && goal.is(body, Py_None) && !orders.nonempty(body)
                 && repair.is(body, Py_None) && reclaim.is(body, Py_None);
             if (idle || checked(PyDict_Contains(assignments, key.get())))
-                append(supporters, owner.get(), body);
+                support_owner[i] = group[i];
         }
 
         auto awaiting = [&]() {

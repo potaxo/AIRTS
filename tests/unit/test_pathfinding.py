@@ -62,6 +62,10 @@ def test_native_search_rejects_bad_heap_and_mismatched_buffers() -> None:
             _native.expand_field(
                 terrain, blocked, costs, following, heap, slots, 1, starts, 0.5, np.empty(6)
             )
+    with pytest.raises(ValueError, match="bounds"):
+        _native.expand_field(
+            terrain, blocked, costs, following, heap, slots, 1, (0,), 0.5, np.empty(6), 6
+        )
     with pytest.raises(ValueError, match="shape"):
         _native.expand_field(terrain, blocked[:1], costs, following, heap, slots, 1, 0)
 
@@ -497,6 +501,35 @@ def test_recovery_batch_keeps_claim_order_and_isolates_cold_searches() -> None:
         assert router.shared_path(start, warm) == resident
         assert router.expanded_cell_count == before
         assert router.cached_field_count == 1
+
+
+def test_recovery_search_survives_ticks_and_distant_edits_but_reopens_a_blocked_leg() -> None:
+    game_map = scenario_map(
+        "resume", "Resume search", (48, 32), [placement("unit", "scout", 1.5, 1.5)]
+    )
+    router = RoutingService(game_map)
+    start, follower = Point(14.5, 3.5), Point(8.5, 3.5)
+    goal, offset = Point(2.5, 3.5), Point(2.25, 3.75)
+    empty: frozenset[tuple[int, int]] = frozenset()
+    far = frozenset({(40, 20)})
+    blocked = far | {(6, 3)}
+    original = router.recovery_path(start, goal, empty)
+    expanded = router.expanded_cell_count
+    router.begin_tick()
+    router.update_buildings(empty, far)
+    nearby = router.recovery_path(follower, offset, far)
+    assert nearby == RoutingService(game_map).shared_path(follower, offset, far)
+    assert nearby.waypoints[-1] == offset
+    assert router.expanded_cell_count == expanded
+    assert router.field_build_count == 1
+
+    router.update_buildings(far, blocked)
+    detour = router.recovery_path(start, goal, blocked)
+    assert detour == RoutingService(game_map).shared_path(start, goal, blocked)
+    assert (6, 3) in original.cells and (6, 3) not in detour.cells
+    router.update_buildings(blocked, far)
+    assert router.recovery_path(start, goal, far) == original
+    assert router.field_build_count == 3
 
 
 def test_local_building_changes_reuse_only_untouched_frontiers() -> None:

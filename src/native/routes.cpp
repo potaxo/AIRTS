@@ -1,6 +1,5 @@
 #include "kernel.h"
 #include <cstdlib>
-#include <limits>
 #include <vector>
 
 namespace airts {
@@ -80,9 +79,8 @@ struct Search {
         }
         while (size) {
             const Cell current = pop();
-            if (++expanded > n) throw InvalidFrontier{};
-            // Retain settled cells behind the heap for this entire batch.
-            // Reset only discovered cells after extracting the final costs.
+            if (++expanded > n || (directed && size > n - expanded)) throw InvalidFrontier{};
+            // Keep the settled suffix behind the open heap across tick boundaries.
             if constexpr (directed) heap[n - expanded] = current;
             const double candidate = costs[current] + terrain[current];
             auto visit = [&](Cell neighbor) {
@@ -117,24 +115,16 @@ struct Search {
         }
         return costs[stop];
     }
-
-    void reset() {
-        for (Cell j = -expanded; j < size; ++j) {
-            const Cell key = valid(heap[j < 0 ? n + j : j]);
-            costs[key] = std::numeric_limits<double>::infinity();
-            positions[key] = -1;
-        }
-    }
 };
 }  // namespace
 
 PyObject* expand_field(PyObject* args) {
     PyObject *grid, *mask, *values, *successors, *queue, *slots, *priorities = Py_None;
-    Py_ssize_t size;
+    Py_ssize_t size, settled = 0;
     PyObject* stops;
     double step = 0;
-    if (!PyArg_ParseTuple(args, "OOOOOOnO|dO", &grid, &mask, &values, &successors,
-                          &queue, &slots, &size, &stops, &step, &priorities)) return nullptr;
+    if (!PyArg_ParseTuple(args, "OOOOOOnO|dOn", &grid, &mask, &values, &successors,
+                          &queue, &slots, &size, &stops, &step, &priorities, &settled)) return nullptr;
     Buffer terrain(grid, false), obstacles(mask, false), costs(values, true);
     Buffer following(successors, true), heap(queue, true), positions(slots, true);
     require(terrain.view.ndim == 2, "expected 2D terrain");
@@ -142,15 +132,15 @@ PyObject* expand_field(PyObject* args) {
     require(h > 0 && w > 0 && h <= PY_SSIZE_T_MAX / w / 8, "invalid map dimensions");
     const Cell n = h * w;
     const bool directed = priorities != Py_None;
-    require(directed ? size == 1 && step > 0 && PyTuple_Check(stops) && PyTuple_GET_SIZE(stops)
-                     : step == 0, "invalid search mode");
+    require(directed ? step > 0 && PyTuple_Check(stops) && PyTuple_GET_SIZE(stops)
+                     : step == 0 && settled == 0, "invalid search mode");
     auto index = [n](PyObject* value) {
         const auto key = PyLong_AsSsize_t(value);
         if (PyErr_Occurred()) throw PythonError{};
         require(key >= 0 && key < n, "invalid frontier bounds");
         return key;
     };
-    require(size >= 0 && size <= n, "invalid frontier bounds");
+    require(settled >= 0 && settled <= n && size >= 0 && size <= n - settled, "invalid frontier bounds");
     std::vector<Cell> starts;
     if (directed) {
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(stops); ++i)
@@ -160,7 +150,7 @@ PyObject* expand_field(PyObject* args) {
     Buffer ranks(directed ? priorities : values, true);
     Search search{w, n, size, stop, terrain.data<double>({h,w}), obstacles.data<unsigned char>({h,w}),
                   costs.data<double>({n}), ranks.data<double>({n}), following.data<Cell>({n}),
-                  heap.data<Cell>({n}), positions.data<Cell>({n}), step};
+                  heap.data<Cell>({n}), positions.data<Cell>({n}), step, settled};
     double cost = 0;
     std::vector<double> results(starts.size());
     try {
@@ -170,7 +160,6 @@ PyObject* expand_field(PyObject* args) {
                 search.stop = starts[i];
                 results[i] = search.run<true>();
             }
-            search.reset();
         } else cost = search.run<false>();
     } catch (InvalidFrontier&) {
         PyErr_SetString(PyExc_ValueError, "invalid route frontier");
@@ -180,7 +169,8 @@ PyObject* expand_field(PyObject* args) {
         auto values_out = own(PyTuple_New(static_cast<Py_ssize_t>(results.size())));
         for (size_t i = 0; i < results.size(); ++i)
             PyTuple_SET_ITEM(values_out.get(), i, own(PyFloat_FromDouble(results[i])).release());
-        return Py_BuildValue("nO", static_cast<Py_ssize_t>(search.expanded), values_out.get());
+        return Py_BuildValue("nnO", static_cast<Py_ssize_t>(search.size),
+                             static_cast<Py_ssize_t>(search.expanded) - settled, values_out.get());
     }
     return Py_BuildValue("nnd", static_cast<Py_ssize_t>(search.size),
                          static_cast<Py_ssize_t>(search.expanded), cost);

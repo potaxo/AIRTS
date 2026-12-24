@@ -63,7 +63,10 @@ def test_compute_matches_exact_vision_and_stable_target_order_after_resize() -> 
             radii[0] = 5
             hostile = [[False] * 4 for _ in range(4)]
             hostile[0][1] = hostile[0][2] = True
-            targets, masks = query(130, 11, rows, labels, radii, hostile)
+            finish = query(130, 11, rows, labels, radii, hostile)
+            with pytest.raises(RuntimeError, match="not been collected"):
+                query(130, 11, rows, labels, radii, hostile)
+            targets, masks = finish()
             assert targets[0] == 1 and (targets[1:] == -1).all()
             for group in range(4):
                 expected = _visibility_words(rows[labels == group], 130, 11)
@@ -71,7 +74,10 @@ def test_compute_matches_exact_vision_and_stable_target_order_after_resize() -> 
             # Reuse the allocation with no shooters or visible enemy territory.
             labels.fill(0)
             radii.fill(-1)
-            targets, masks = query(130, 11, rows, labels, radii, hostile)
+            next_batch = query(130, 11, rows, labels, radii, hostile)
+            with pytest.raises(RuntimeError, match="stale"):
+                finish()
+            targets, masks = next_batch()
             assert (targets == -1).all()
             assert not masks[1:].any()
     finally:

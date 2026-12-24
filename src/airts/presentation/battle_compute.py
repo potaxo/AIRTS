@@ -1,5 +1,8 @@
 """Worker-owned OpenGL compute for dense combat and visibility batches."""
 
+import sys
+from collections.abc import Callable
+from functools import partial
 from importlib import import_module
 from typing import Any
 
@@ -122,14 +125,24 @@ class BattleCompute:
     """Construct, dispatch and release on the tick thread with its own context."""
 
     def __init__(self) -> None:
+        self._flush: Callable[[], None] | None = None
+        if sys.platform == "win32":
+            from ctypes import WinDLL
+
+            # On WGL a standalone context has no buffer swap to submit work.
+            flush = WinDLL("opengl32.dll").glFlush
+            flush.argtypes = ()
+            flush.restype = None
+            self._flush = flush
         self.context: Any = import_module("moderngl").create_standalone_context(require=330)
+        self._pending: tuple[int, int, int, int] | None = None
         self.programs: list[Any] = []
         self.buffers: list[Any] = []
         try:
             for source in (_RESET, _INDEX, _NEAREST):
                 self.programs.append(self.context.compute_shader(source))
             # Drivers can defer compilation until the first dispatch.
-            self(1, 1, np.zeros((1, 3)), np.zeros(1, dtype=np.int64), np.zeros(1), [[False]])
+            self(1, 1, np.zeros((1, 3)), np.zeros(1, dtype=np.int64), np.zeros(1), [[False]])()
         except Exception:
             self.close()
             raise
@@ -137,6 +150,7 @@ class BattleCompute:
     def close(self) -> None:
         for resource in (*self.buffers, *self.programs):
             resource.release()
+        self._pending = None
         self.buffers.clear()
         self.programs.clear()
         if self.context is not None:
@@ -151,7 +165,9 @@ class BattleCompute:
         labels: IntArray,
         radii: FloatArray,
         enemies: list[list[bool]],
-    ) -> tuple[IntArray, WordArray]:
+    ) -> Callable[[], tuple[IntArray, WordArray]]:
+        if self._pending is not None:
+            raise RuntimeError("battle results have not been collected")
         n, groups = len(rows), len(enemies)
         grid = ((2 * width + 4) // 5, (2 * height + 4) // 5)
         stride = 2 * ((width + 63) // 64)
@@ -171,7 +187,6 @@ class BattleCompute:
             buffer.bind_to_storage_buffer(i)
         for i, data in enumerate(inputs):
             self.buffers[i].write(data)
-        output = self.buffers[6]
         reset, index, nearest = self.programs
         cells = sizes[4] // 4
         reset["cells"].value = cells
@@ -186,7 +201,17 @@ class BattleCompute:
             program["count"].value = n
             program.run((n + 63) // 64)
             self.context.memory_barrier()
-        raw = output.read(size=sizes[-1])
+        if self._flush is not None:
+            self._flush()
+        self._pending = n, groups, height, sizes[-1]
+        return partial(self.finish, self._pending)
+
+    def finish(self, batch: tuple[int, int, int, int]) -> tuple[IntArray, WordArray]:
+        if batch is not self._pending:
+            raise RuntimeError("stale battle result")
+        n, groups, height, size = batch
+        raw = self.buffers[6].read(size=size)
+        self._pending = None
         targets = np.frombuffer(raw, dtype=np.int32, count=n).astype(np.int64) - 1
         masks = np.frombuffer(raw, dtype=np.uint64, offset=4 * n).reshape(groups, height, -1)
         return targets, masks

@@ -49,21 +49,21 @@ struct Grid {
         return used;
     }
 
-    void normal(Index i, Index j, double* out) const {
+    double normal(Index i, Index j, double* out) const {
         double dx = xy[i * 2] - xy[j * 2], dy = xy[i * 2 + 1] - xy[j * 2 + 1];
-        out[0] = dx * dx + dy * dy;
-        if (i == j) return;
+        const double squared = dx * dx + dy * dy;
         double length;
-        if (out[0] > 1e-18) {
-            length = out[3] = std::sqrt(out[0]);
+        if (squared > 1e-18) {
+            length = out[2] = std::sqrt(squared);
         } else {
             dx = direction[i * 2] - direction[j * 2];
             dy = direction[i * 2 + 1] - direction[j * 2 + 1];
             length = _hypot(dx, dy);
-            out[3] = 0;
+            out[2] = 0;
         }
-        out[1] = dx / length;
-        out[2] = dy / length;
+        out[0] = dx / length;
+        out[1] = dy / length;
+        return squared;
     }
 };
 
@@ -154,7 +154,7 @@ static PyObject* item(PyObject* tuple, Index index) {
 struct Invalid {};
 // Each cached row has at most 32 slots. Keep per-pass masks in stable
 // neighbor order and the original broad-phase counts for diagnostics.
-constexpr Index screen_width = 7;
+constexpr Index screen_width = 7, gather_width = 32;
 struct Batch {
     std::deque<Buffer> buffers;
     Grid grid{};
@@ -163,7 +163,7 @@ struct Batch {
     const Index *order, *offsets, *cells;
     Index *counts, *ids;
     const double *walls, *speeds, *radii;
-    double *ranges, *geometry;
+    double* geometry;
     const Flag* active;
     double* preferred;
     Flag *driven, *pressure, *yielded;
@@ -197,14 +197,13 @@ struct Batch {
         cells = array<Index>(body_cells, {n, 2});
         grid.direction = array<double>(axis, {n, 2});
 
-        auto& neighbors = buffers.emplace_back(item(cache, 3), fill);
+        auto& neighbors = buffers.emplace_back(item(cache, 2), fill);
         require(neighbors.view.ndim == 2, "expected contact rows");
         width = neighbors.view.shape[1];
         const Index cached = width ? n : 0;
         ids = neighbors.data<Index>({cached, width});
-        ranges = array<double>(item(cache, 1), {cached}, fill);
-        counts = array<Index>(item(cache, 2), {cached}, fill);
-        geometry = array<double>(item(cache, 4), {cached, width, 4}, fill);
+        counts = array<Index>(item(cache, 1), {cached}, fill);
+        geometry = array<double>(item(cache, 3), {cached, width, 3}, fill);
         auto boundary = item(args, 4);
         offsets = array<Index>(item(boundary, 0), {n + 1});
         walls = array<double>(item(boundary, 1), {offsets[n], 3});
@@ -241,7 +240,7 @@ struct Batch {
             if (column >= width || column >= counts[i]) throw Invalid{};
             const Index slot = i * width + column, j = ids[slot];
             if (j < 0 || j >= n) throw Invalid{};
-            visit(j, geometry + slot * 4, slot);
+            visit(j, geometry + slot * 3, slot);
             mask &= mask - 1;
         }
     }
@@ -266,31 +265,16 @@ struct Batch {
     template<class Visit>
     void query(Index i, double radius, Visit visit) {
         const auto& g = grid;
-        if (!width || counts[i] < 0 || radius > ranges[i]) {
-            if (scratch.empty()) scratch.resize(n);
-            const Index count = g.gather(i, radius, scratch.data(), n);
-            if (count < 0) throw Invalid{};
-            for (Index k = 0; k < count; ++k) {
-                const Index j = scratch[k];
-                if (i == j) continue;
-                ++candidates;
-                double pair[4];
-                g.normal(i, j, pair);
-                visit(j, pair, -1);
-            }
-            return;
-        }
-        const Index count = counts[i];
-        if (count > width) throw Invalid{};
-        const auto bounds = window(i, radius);
-        for (Index k = i * width; k < i * width + count; ++k) {
-            const Index j = ids[k];
-            if (j == i) continue;
-            if (j < 0 || j >= n) throw Invalid{};
-            auto pair = geometry + 4*k;
-            if (!bounds.contains(pair[0], cells + 2*j)) continue;
+        if (scratch.empty()) scratch.resize(n);
+        const Index count = g.gather(i, radius, scratch.data(), n);
+        if (count < 0) throw Invalid{};
+        for (Index k = 0; k < count; ++k) {
+            const Index j = scratch[k];
+            if (i == j) continue;
             ++candidates;
-            visit(j, pair, k);
+            double pair[3];
+            g.normal(i, j, pair);
+            visit(j, pair, -1);
         }
     }
 };
@@ -395,7 +379,7 @@ struct Prediction : Batch {
         if ((stationary[i] == stationary[j] && j <= i) || (active[i] && stationary[j]) ||
             (second && !driven[i] && !driven[j])) return false;
         ++checks;
-        const double gap = radii[i] + radii[j] - geo[3];
+        const double gap = radii[i] + radii[j] - geo[2];
         if (gap >= 0) return true;
         if (gap < -speeds[i] - speeds[j]) return false;
         return !active[i] || !active[j] || (masses[i] != masses[j] && (strong[i] || strong[j]));
@@ -417,45 +401,48 @@ struct Prediction : Batch {
             const double envelope = base + speed + max_step;
             const double fringe = base + (speeds[i] + fringe_step) * 0.25;
             auto out = screened + i * screen_width;
-            // Gather once with the full pre-recovery speed cap. The row is
-            // private to this lane until all normals and masks are committed.
+            // Keep the broad phase local. Publish only pairs used by at
+            // least one pass, in ID order. Either overflow repeats the full query.
             const double cap = original[i];
-            ranges[i] = std::max(base + cap + max_step, base + (cap + max_step));
-            counts[i] = grid.gather(i, ranges[i], ids + i * width, width);
-            if (counts[i] == -2) throw Invalid{};
-            if (counts[i] < 0) {
-                out[0] = out[3] = out[5] = -1;
-                continue;
-            }
-            if (std::max({radius, envelope, fringe}) > ranges[i]) throw Invalid{};
+            const double range = std::max(base + cap + max_step, base + (cap + max_step));
+            Index gathered[gather_width];
+            const Index count = grid.gather(i, range, gathered, gather_width);
+            if (count == -2 || std::max({radius, envelope, fringe}) > range) throw Invalid{};
             const auto predict = window(i, radius), certify = window(i, envelope);
             const auto release = window(i, fringe);
             bool ready = driven[i];
-            Index mask = 0, certificate = 0, nearby = 0, tested = 0;
+            Index mask = 0, certificate = 0, nearby = 0, tested = 0, used = 0;
             candidates = checks = 0;
-            for (Index k = 0; k < counts[i]; ++k) {
-                const Index slot = i * width + k, j = ids[slot];
-                auto geo = geometry + 4*slot;
-                grid.normal(i, j, geo);
+            for (Index k = 0; k < count; ++k) {
+                const Index j = gathered[k];
                 if (j == i) continue;
+                double geo[3];
+                const double squared = grid.normal(i, j, geo);
                 const auto location = cells + 2*j;
-                const Index bit = Index{1} << k;
-                if (predict.contains(geo[0], location)) {
+                const Index bit = Index{1} << used;
+                if (predict.contains(squared, location)) {
                     ++candidates;
                     if (eligible(i, j, geo, false)) {
                         mask |= bit;
-                        // Preserve even sub-overlap corrections in pair().
-                        ready = ready || driven[j] || radii[i] + radii[j] - geo[3] > 1e-9;
+                        ready = ready || driven[j] || radii[i] + radii[j] - geo[2] > 1e-9;
                     }
                 }
-                if (certify.contains(geo[0], location)) {
+                if (certify.contains(squared, location)) {
                     ++tested;
-                    // Retain all planes reachable at both speed caps, with a
-                    // margin larger than the circle solver's rounding tolerance.
-                    if (geo[3] <= radii[i] + radii[j] + speed + limit(j) + 1e-4)
+                    if (geo[2] <= radii[i] + radii[j] + speed + limit(j) + 1e-4)
                         certificate |= bit;
                 }
-                if (release.contains(geo[0], location)) nearby |= bit;
+                if (release.contains(squared, location)) nearby |= bit;
+                if (!((mask | certificate | nearby) & bit)) continue;
+                if (used == width) { used = -1; break; }
+                const Index slot = i * width + used++;
+                ids[slot] = j;
+                std::copy_n(geo, 3, geometry + 3*slot);
+            }
+            counts[i] = count < 0 ? -1 : used;
+            if (counts[i] < 0) {
+                out[0] = out[3] = out[5] = -1;
+                continue;
             }
             out[0] = mask;
             out[1] = candidates;
@@ -468,7 +455,7 @@ struct Prediction : Batch {
     }
 
     void pair(Index i, Index j, const double* geo, Index slot, bool second) {
-        const double length = geo[3];
+        const double length = geo[2];
         const double gap = radii[i] + radii[j] - length;
         if (gap > 1e-8) {
             if (!second) overlap(i, j, gap, length);
@@ -483,7 +470,7 @@ struct Prediction : Batch {
     }
 
     void correct_pair(Index i, Index j, const double* geo, bool weighted) {
-        const double nx = geo[1], ny = geo[2], gap = radii[i] + radii[j] - geo[3];
+        const double nx = geo[0], ny = geo[1], gap = radii[i] + radii[j] - geo[2];
         const double required = std::min(gap + 1e-8, (speeds[i] + speeds[j]) * 0.25);
         auto deficit = [&]() {
             return required - (nx * (preferred[2*i] - preferred[2*j]) +
@@ -545,7 +532,7 @@ struct Prediction : Batch {
         }
         auto scan = [&](Index i, bool second) {
             const auto radius = reach(i, moving);
-            if (!second && (!width || counts[i] < 0 || radius > ranges[i]))
+            if (!second)
                 retry.push_back(-1 - i);
             query(i, radius, [&](Index j, const double* geo, Index slot) {
                 if (eligible(i, j, geo, second)) pair(i, j, geo, slot, second);
@@ -560,7 +547,7 @@ struct Prediction : Batch {
                 continue;
             }
             const auto row = screened + screen_width*i;
-            if (row[1] < 0 || row[1] > width || row[2] < 0 || row[2] > row[1]) throw Invalid{};
+            if (row[1] < 0 || row[1] > gather_width || row[2] < 0 || row[2] > row[1]) throw Invalid{};
             candidates += row[1];
             checks += row[2];
             if (!row[0]) continue;
@@ -583,7 +570,7 @@ struct Prediction : Batch {
             };
             for (const Index slot : retry) {
                 if (slot >= 0) {
-                    replay(slot / width, ids[slot], geometry + 4*slot);
+                    replay(slot / width, ids[slot], geometry + 3*slot);
                     continue;
                 }
                 const Index i = -1 - slot;
@@ -638,14 +625,14 @@ struct Certification : Batch {
             // Read the latest certified displacement of each neighbor. A common
             // original normal bounds the entire relative trajectory, including t=0.
             auto constrain = [&](Index j, const double* geo, Index) {
-                const double nx = geo[1], ny = geo[2];
-                double gap = std::min(0.0, radii[i] + radii[j] - geo[3]);
+                const double nx = geo[0], ny = geo[1];
+                double gap = std::min(0.0, radii[i] + radii[j] - geo[2]);
                 gap += nx * (result[2*j] - grid.xy[2*j]) + ny * (result[2*j+1] - grid.xy[2*j+1]);
                 if (gap > -speed - 1e-8) planes.push_back({nx, ny, gap});
             };
             if (screened && screened[i * screen_width + 3] >= 0) {
                 const auto row = screened + i * screen_width;
-                if (row[4] < 0 || row[4] > width) throw Invalid{};
+                if (row[4] < 0 || row[4] > gather_width) throw Invalid{};
                 candidates += row[4];
                 checks += row[4];
                 masked(i, row[3], constrain);

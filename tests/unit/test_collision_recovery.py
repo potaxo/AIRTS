@@ -50,7 +50,7 @@ def test_dense_contact_rows_include_boundary_and_coincident_pairs_after_reuse() 
     for size in (n, n + 1, n):
         rows = workspace.prepare(points[:size], np.full(size, 0.25), np.full(size, 0.25), obstacles)
         assert rows is not None
-        active = np.zeros(size, dtype=np.bool_)
+        active = np.ones(size, dtype=np.bool_)
         advance_positions(
             points[:size],
             points[:size],
@@ -65,13 +65,14 @@ def test_dense_contact_rows_include_boundary_and_coincident_pairs_after_reuse() 
             0,
             neighbor_rows=rows,
         )
-        assert rows.counts[0] == 3
-        np.testing.assert_array_equal(rows.ids[0, :3], [0, 1, 2])
-        np.testing.assert_array_equal(rows.geometry[0, 2], [1, -1, 0, 1])
-        normal = rows.geometry[0, 1, 1:3]
+        # The coincident body and the exact full-speed boundary survive.
+        # The body one ULP beyond the query and self are excluded.
+        np.testing.assert_array_equal(rows.ids[0, : rows.counts[0]], [1, 2])
+        np.testing.assert_array_equal(rows.geometry[0, 1], [-1, 0, 1])
+        normal = rows.geometry[0, 0, :2]
         assert np.linalg.norm(normal) == pytest.approx(1)
-        np.testing.assert_array_equal(normal, -rows.geometry[1, 0, 1:3])
-        assert rows.geometry[0, 1, 3] == 0
+        np.testing.assert_array_equal(normal, -rows.geometry[1, 0, :2])
+        assert rows.geometry[0, 0, 2] == 0
 
 
 def test_recycled_contact_arrays_match_fresh_solves_after_a_crowd_disperses() -> None:
@@ -109,11 +110,13 @@ def test_recycled_contact_arrays_match_fresh_solves_after_a_crowd_disperses() ->
         assert actual[2] == expected[2]
 
 
-def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None:
+@pytest.mark.parametrize("cluster", [26, 36])
+def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies(cluster: int) -> None:
     count = DENSE_QUERY_MIN_ROWS
     ids = np.arange(count, dtype=np.int64)
     positions = np.column_stack((10.0 + ids % 32 * 1.5, 10.0 + ids // 32 * 1.5))
-    positions[:36] = (5.0, 5.0)
+    # Exercise both a full compact row and a full broad-phase buffer.
+    positions[:cluster] = (5.0, 5.0)
     # A driven body hits a passive chain in a cached row. Its correction
     # requires a second sweep, alongside the overfull coincident rows.
     positions[36:40] = [(8, 6), (8.76, 6), (9.52, 6), (10.28, 6)]
@@ -150,8 +153,8 @@ def test_parallel_neighbor_rows_preserve_contacts_with_overfull_bodies() -> None
 
     reference, reference_pressure, checks, work = advance(None)
     result, pressure, cached_checks, cached_work = advance(cached)
-    assert np.all(cached.counts[:36] == -1)
-    assert np.all(cached.counts[36:] > 0)
+    assert np.all(cached.counts[:cluster] == -1)
+    assert np.all(cached.counts[cluster:] >= 0)
     np.testing.assert_array_equal(result, reference)
     np.testing.assert_array_equal(pressure, reference_pressure)
     assert pressure[37]
@@ -192,9 +195,9 @@ def test_resting_ranks_relay_contact_in_either_sweep_order(reverse: bool) -> Non
     np.testing.assert_array_equal(result, expected)
 
 
-def test_dense_screen_matches_full_sweeps_with_mixed_caps_and_changing_order() -> None:
+@pytest.mark.parametrize("count", [480, 960, DENSE_QUERY_MIN_ROWS])
+def test_dense_screen_matches_full_sweeps_with_mixed_caps_and_changing_order(count: int) -> None:
     rng = np.random.default_rng(892)
-    count = DENSE_QUERY_MIN_ROWS
     obstacles = np.zeros((60, 60), dtype=np.bool_)
     obstacles[:, 0] = True
     cache = ContactNeighborWorkspace()
@@ -324,6 +327,48 @@ def test_sparse_projection_releases_redundant_singular_contact_row() -> None:
         squared = float(relative @ relative)
         fraction = min(1.0, max(0.0, -float(offset @ relative) / squared)) if squared else 0.0
         assert np.linalg.norm(offset + fraction * relative) >= 1.0 - 1e-10
+
+
+def test_sparse_anchor_return_respects_an_external_seed_and_another_return() -> None:
+    # Two isolated returns in a larger world. The first must leave room for
+    # an incoming neighbor which is outside the set being solved.
+    n = 256
+    ids = np.arange(n, dtype=np.int64)
+    positions = np.column_stack((3.0 + ids % 16 * 3, 3.0 + ids // 16 * 3))
+    positions[2] = positions[1] + (0.9, 0.0)
+    goals = positions.copy()
+    goals[[1, 220], 0] += 1.0
+    seed = np.zeros_like(positions)
+    seed[2, 0] = -0.12
+    modes = np.zeros(n, dtype=np.int64)
+    modes[[1, 220]] = 2
+    radii, speeds = np.full(n, 0.35), np.full(n, 0.4)
+    obstacles = np.zeros((54, 54), dtype=np.bool_)
+    rows = ContactNeighborWorkspace().prepare(positions, radii, speeds, obstacles)
+    assert rows is not None
+    grid = rows.spatial
+    _return_anchors(
+        positions,
+        goals,
+        radii,
+        speeds,
+        grid.identity_directions,
+        obstacles,
+        ids,
+        modes,
+        grid.heads,
+        grid.links,
+        grid.columns,
+        grid.rows,
+        grid.bucket_size,
+        np.empty(n, dtype=np.int64),
+        np.empty((100, 3)),
+        seed,
+        np.zeros(4, dtype=np.int64),
+    )
+    expected = np.zeros_like(seed)
+    expected[[1, 2, 220], 0] = [0.08, -0.12, 0.2]
+    np.testing.assert_allclose(seed, expected, atol=1e-12)
 
 
 def test_anchor_gradient_shares_speed_cap_with_nonzero_certified_seed() -> None:

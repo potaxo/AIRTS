@@ -44,7 +44,7 @@ from airts.presentation.ui import selection
 from airts.presentation.visuals.work import work_sources
 from airts.simulation import Simulation
 from airts.systems.repair import building_distance
-from airts.systems.repair_positions import service_route
+from airts.systems.repair_positions import service_area, service_route
 from airts.world.map import load_map_data
 from airts.world.units.catalog import EntityKind
 
@@ -83,6 +83,22 @@ def repair_world() -> Simulation:
             }
         )
     )
+
+
+def test_repair_slots_reopen_when_a_neighboring_building_is_removed() -> None:
+    world = Simulation(
+        scenario_map(
+            "repair_exit",
+            "Repair exit",
+            (20, 16),
+            [placement("factory", "factory", 4, 4), placement("neighbor", "factory", 8, 4)],
+        )
+    )
+    factory = world.entities["factory"]
+    slot = Point(8.5, 4.5)
+    assert slot not in service_area(world, factory)
+    assert world.remove_entity("neighbor").accepted
+    assert slot in service_area(world, factory)
 
 
 def test_repair_search_prunes_remote_and_lower_priority_buildings() -> None:

@@ -317,7 +317,8 @@ def test_stalled_corner_skip_requires_contact_and_records_the_interrupted_leg(
 
 
 @pytest.mark.parametrize(
-    ("shape", "count"), [("short", 480), ("rectangle", 480), ("circle", 480), ("circle", 960)]
+    ("shape", "count"),
+    [("short", 480), ("short", 960), ("rectangle", 480), ("circle", 480), ("circle", 960)],
 )
 def test_large_patrol_physically_circulates_after_arrival(shape: str, count: int) -> None:
     ids = tuple(f"u{i:04}" for i in range(count))
@@ -350,6 +351,7 @@ def test_large_patrol_physically_circulates_after_arrival(shape: str, count: int
     x, y = positions.transpose(2, 0, 1)
     if shape == "short":
         crossed = (x.min(axis=0) < 67) & (x.max(axis=0) > 69)
+        assert crossed.all()
     else:
         width, height = (8, 5) if shape == "rectangle" else (1, 1)
         crossed = np.logical_and.reduce(
@@ -359,7 +361,7 @@ def test_large_patrol_physically_circulates_after_arrival(shape: str, count: int
                 for sy in (-1, 1)
             ]
         )
-    assert crossed.mean() >= 0.95
+        assert crossed.mean() >= 0.95
     assert np.all(np.linalg.norm(np.ptp(positions, axis=0), axis=1) > 1.0)
 
 

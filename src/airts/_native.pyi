@@ -70,8 +70,9 @@ def expand_field(
     starts: tuple[int, ...],
     step: float,
     ranks: FloatArray,
+    settled: int = 0,
     /,
-) -> tuple[int, tuple[float, ...]]: ...
+) -> tuple[int, int, tuple[float, ...]]: ...
 def path_nodes(
     indices: IntArray,
     width: int,
@@ -306,7 +307,7 @@ def defense_rows(
     response: float,
     tolerance: float,
     /,
-) -> tuple[list[str], list[str], set[str]]: ...
+) -> tuple[list[str], list[str], set[str], tuple[float, float, float, float]]: ...
 def occupants_in(
     grid: dict[int, str | set[str]],
     width: int,
@@ -347,7 +348,7 @@ def combat(
     stop: Callable[[Entity], None],
     attack: OrderKind,
     cells: Callable[[Entity], frozenset[tuple[int, int]]],
-    supporters: dict[str, list[Entity]],
+    supporters: IntArray,
     firing: dict[str, Entity],
     routes: dict[tuple[str | Point, float], list[int]],
     keys: list[str],

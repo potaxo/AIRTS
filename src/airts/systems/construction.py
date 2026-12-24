@@ -124,7 +124,6 @@ def validate_building_placement(
     kind: EntityKind,
     position: Point,
     *,
-    ignore_construction_id: str | None = None,
     owner_id: str | None = None,
 ) -> ValidationFailure | None:
     if not position.x.is_integer() or not position.y.is_integer():
@@ -140,14 +139,12 @@ def validate_building_placement(
         return ValidationFailure(ValidationPhase.SPATIAL, "FOOTPRINT_OUTSIDE_MAP", "position")
     if any(not simulation.game_map.is_cell_passable(cell) for cell in cells):
         return ValidationFailure(ValidationPhase.SPATIAL, "BUILDING_TERRAIN_BLOCKED", "position")
+    if cells.isdisjoint(simulation._building_cells()):
+        return None
     ignored_site = None
     if owner_id is not None:
         existing = resumable_site(simulation, kind, position, owner_id)
         ignored_site = None if existing is None else existing.entity_id
-    if ignore_construction_id is not None:
-        parameters = simulation.automations[ignore_construction_id].parameters
-        assert isinstance(parameters, ConstructionParameters)
-        ignored_site = parameters.site_entity_id
     if any(
         entity_id != ignored_site and not simulation.entities[entity_id].is_movable
         for cell in cells
@@ -264,13 +261,9 @@ def drive_construction(simulation: Simulation, automation: Automation) -> None:
         return
     if parameters.site_entity_id is None:
         placement_failure = validate_building_placement(
-            simulation,
-            parameters.building_kind,
-            parameters.position,
-            ignore_construction_id=automation.automation_id,
+            simulation, parameters.building_kind, parameters.position
         )
         if placement_failure is not None:
-            # Another real building may have covered this non-reserving blueprint.
             automation_lifecycle.transition(
                 simulation, automation, AutomationStatus.FAILED, placement_failure.code
             )
@@ -376,12 +369,15 @@ def apply_construction_work(simulation: Simulation, building: Entity, work: floa
     start_next_construction(simulation)
 
 
+_MAX_MOBILE_RADIUS = max(collision_radius(kind) for kind in EntityKind if kind.profile.movable)
+
+
 def blueprint_occupants(
     simulation: Simulation, parameters: ConstructionParameters
 ) -> tuple[str, ...]:
     """Include discs crossing an edge even when their center cell is outside the footprint."""
     width, height = parameters.building_kind.profile.footprint
-    radius = max(collision_radius(kind) for kind in EntityKind if kind.profile.movable)
+    radius = _MAX_MOBILE_RADIUS
     nearby = simulation.occupancy.occupants_in(
         floor(parameters.position.x - radius),
         floor(parameters.position.y - radius),

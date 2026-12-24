@@ -7,13 +7,12 @@ import numpy as np
 
 from airts.navigation.collision._compile import compile_collision, inline_collision
 from airts.world._numeric import (
-    DENSE_QUERY_MIN_ROWS,
     BoolArray,
     FloatArray,
     IntArray,
 )
 
-_CACHED_NEIGHBORS_PER_BODY = 32
+_CACHED_NEIGHBORS_PER_BODY = 24
 
 
 class ContactIndex(NamedTuple):
@@ -30,14 +29,12 @@ class ContactIndex(NamedTuple):
 
 class ContactNeighborRows(NamedTuple):
     spatial: ContactIndex
-    ranges: FloatArray
     counts: IntArray
     ids: IntArray
     geometry: FloatArray
 
 
 _EMPTY_INT = np.empty(0, dtype=np.int64)
-_EMPTY_FLOAT = np.empty(0, dtype=np.float64)
 EMPTY_CONTACT_NEIGHBORS = ContactNeighborRows(
     ContactIndex(
         0.0,
@@ -50,10 +47,9 @@ EMPTY_CONTACT_NEIGHBORS = ContactNeighborRows(
         np.empty((0, 2), dtype=np.int64),
         np.empty((0, 2), dtype=np.float64),
     ),
-    _EMPTY_FLOAT,
     _EMPTY_INT,
     np.empty((0, 0), dtype=np.int64),
-    np.empty((0, 0, 4), dtype=np.float64),
+    np.empty((0, 0, 3), dtype=np.float64),
 )
 
 
@@ -140,23 +136,21 @@ class ContactNeighborWorkspace:
         self, positions: FloatArray, radii: FloatArray, speeds: FloatArray, obstacles: BoolArray
     ) -> ContactNeighborRows | None:
         count = len(positions)
-        if count < DENSE_QUERY_MIN_ROWS:
+        if count < 128:
             return None
         if count > self.capacity:
-            block = DENSE_QUERY_MIN_ROWS
+            block = 256
             self.capacity = ((count + block - 1) // block) * block
-            self.ranges = np.empty(self.capacity, dtype=np.float64)
             self.counts = np.empty(self.capacity, dtype=np.int64)
             self.ids = np.empty((self.capacity, _CACHED_NEIGHBORS_PER_BODY), dtype=np.int64)
             self.geometry = np.empty(
-                (self.capacity, _CACHED_NEIGHBORS_PER_BODY, 4), dtype=np.float64
+                (self.capacity, _CACHED_NEIGHBORS_PER_BODY, 3), dtype=np.float64
             )
             self.directions = _identity_directions(self.capacity)
         spatial = index_contacts(positions, radii, speeds, obstacles, self.directions[:count])
-        # The parallel screen fills these buffers after motion preparation.
+        # The contact screen fills these buffers after motion preparation.
         return ContactNeighborRows(
             spatial,
-            self.ranges[:count],
             self.counts[:count],
             self.ids[:count],
             self.geometry[:count],
